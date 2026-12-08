@@ -78,6 +78,10 @@ pub struct MemoryCloud {
     pub bare_etags: bool,
     /// Before each of the next N downloads, "another device" modifies the target file first.
     pub modify_before_download: u8,
+    /// Whether downloads ignore `Range` and answer with the whole file.
+    pub ignore_ranges: bool,
+    /// Counts [`Self::expire_download_urls`]: OneDrive's pre-signed download URLs carry it.
+    download_generation: u32,
     issued: u32,
     challenge: Option<String>,
     code: Option<String>,
@@ -141,6 +145,8 @@ impl MemoryCloud {
             client_secret: None,
             bare_etags: false,
             modify_before_download: 0,
+            ignore_ranges: false,
+            download_generation: 0,
             issued: 0,
             challenge: None,
             code: None,
@@ -205,6 +211,11 @@ impl MemoryCloud {
     /// Invalidates the current access token (simulating expiry); the next request carrying it gets a 401.
     pub fn expire_access_token(&mut self) {
         self.access_token = "expired".into();
+    }
+
+    /// Expires every pre-signed OneDrive download URL handed out so far; they answer 401 from now on.
+    pub fn expire_download_urls(&mut self) {
+        self.download_generation += 1;
     }
 
     /// Location in the whole drive of a path as the caller sees it (relative to its root), for the current scope.
@@ -316,7 +327,7 @@ impl MemoryCloud {
         }
         if host == ONEDRIVE_DOWNLOAD_HOST {
             assert!(request.header("Authorization").is_none(), "pre-signed downloads must not carry credentials");
-            return self.onedrive_download(&url);
+            return self.onedrive_download(&url, &request);
         }
         if host == ONEDRIVE_UPLOAD_HOST {
             assert!(request.header("Authorization").is_none(), "upload session URLs must not carry credentials");
@@ -332,6 +343,7 @@ impl MemoryCloud {
             "www.googleapis.com" => {
                 let app_only = self.granted != Some(AccessScope::Full);
                 self.google.modify_before_download = self.modify_before_download;
+                self.google.ignore_ranges = self.ignore_ranges;
                 let response = self.google.handle(&url, &request, app_only, self.page_size);
                 self.modify_before_download = self.google.modify_before_download;
                 response
@@ -448,9 +460,9 @@ impl MemoryCloud {
             }
             "/2/files/download" => match self.nodes.get(&key) {
                 Some(Node::File { data, .. }) => {
-                    let data = data.clone();
                     let metadata = self.dropbox_file_metadata(&key);
-                    HttpResponse { status: 200, headers: vec![("Dropbox-API-Result".into(), metadata.to_string())], body: data }
+                    let whole = HttpResponse::new(200).with_header("Dropbox-API-Result", metadata.to_string());
+                    super::ranged(request, data, super::Ranges { ignore: self.ignore_ranges, ..Default::default() }, whole)
                 }
                 Some(Node::Dir) => dropbox_error("path/not_file/.."),
                 None => dropbox_error("path/not_found/.."),
@@ -579,8 +591,9 @@ impl MemoryCloud {
                 "lastModifiedDateTime": "2026-10-28T09:12:40Z",
                 "file": { "mimeType": "application/octet-stream" },
                 "@microsoft.graph.downloadUrl": format!(
-                    "https://{ONEDRIVE_DOWNLOAD_HOST}/{}?v={version}",
-                    key.iter().map(|part| utf8_percent_encode(part, NON_ALPHANUMERIC).to_string()).collect::<Vec<_>>().join("/")
+                    "https://{ONEDRIVE_DOWNLOAD_HOST}/{}?v={version}&g={}",
+                    key.iter().map(|part| utf8_percent_encode(part, NON_ALPHANUMERIC).to_string()).collect::<Vec<_>>().join("/"),
+                    self.download_generation
                 ),
             }),
         })
@@ -819,7 +832,10 @@ impl MemoryCloud {
         self.graph_upload(key, &query, None, session.data)
     }
 
-    fn onedrive_download(&mut self, url: &Url) -> HttpResponse {
+    fn onedrive_download(&mut self, url: &Url, request: &HttpRequest) -> HttpResponse {
+        if !url.query_pairs().any(|(name, value)| name == "g" && value == self.download_generation.to_string().as_str()) {
+            return HttpResponse::new(401);
+        }
         let key: Vec<String> = url
             .path()
             .split('/')
@@ -832,7 +848,9 @@ impl MemoryCloud {
             self.nodes.insert(key.clone(), Node::File { data: b"changed elsewhere".to_vec(), version });
         }
         match self.nodes.get(&key) {
-            Some(Node::File { data, .. }) => HttpResponse { status: 200, headers: Vec::new(), body: data.clone() },
+            Some(Node::File { data, .. }) => {
+                super::ranged(request, data, super::Ranges { ignore: self.ignore_ranges, ..Default::default() }, HttpResponse::new(200))
+            }
             _ => HttpResponse { status: 404, headers: Vec::new(), body: Vec::new() },
         }
     }

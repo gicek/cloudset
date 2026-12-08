@@ -1,12 +1,13 @@
 use std::time::SystemTime;
 
 use crate::connection::{Connection, ProviderKind};
-use crate::entry::{Entry, File, Precondition};
+use crate::entry::{Entry, File, FileHandle, FileRange, Precondition};
 use crate::error::CloudError;
 use crate::http::Limits;
 use crate::operation::BoxOperation;
-use crate::operation::Ready;
+use crate::operation::{Ready, map};
 use crate::path::RemotePath;
+use crate::range::Span;
 use crate::webdav::Dav;
 use crate::{dropbox, gdrive, nextcloud, onedrive, synology};
 
@@ -132,6 +133,55 @@ impl Client {
             ProviderKind::GoogleDrive => gdrive::read(&self.connection, &self.config, path),
             ProviderKind::Synology => synology::read(&self.connection, &self.config, path),
         }
+    }
+
+    /// Locates a file for [`Self::read_range`]; `None` if it does not exist. A directory reports
+    /// [`CloudError::InvalidResponse`], and the connection root [`CloudError::InvalidPath`].
+    ///
+    /// Opening costs one request (on Google Drive, one per path segment). The handle then reads any number of ranges
+    /// with one request each, so keep it while the file is in use.
+    pub fn open(&self, path: RemotePath) -> BoxOperation<Option<FileHandle>> {
+        if path.is_root() {
+            return Box::new(Ready::err(CloudError::InvalidPath));
+        }
+        match self.connection.provider() {
+            ProviderKind::WebDav | ProviderKind::Nextcloud => dispatch(self.dav(), |dav| dav.open(path)),
+            ProviderKind::Dropbox => dropbox::open(&self.connection, &self.config, path),
+            ProviderKind::OneDrive => onedrive::open(&self.connection, &self.config, path),
+            ProviderKind::GoogleDrive => gdrive::open(&self.connection, &self.config, path),
+            ProviderKind::Synology => synology::open(&self.connection, &self.config, path),
+        }
+    }
+
+    /// Up to `len` bytes of an open file, starting at `offset`: fewer only at the end of the file, and none at or past
+    /// it. One request, which downloads the range and nothing else. `len` is bound by [`Limits::max_body_bytes`];
+    /// a longer range reports [`CloudError::TooLarge`] before anything is sent.
+    ///
+    /// The bytes belong to the version the handle was opened for where the provider can tell: WebDAV servers with
+    /// strong ETags and Dropbox check the version itself, and every provider notices a changed size. A file that was
+    /// replaced reports [`CloudError::StaleHandle`], and a deleted one [`CloudError::NotFound`]. OneDrive, Google
+    /// Drive, Synology and WebDAV servers without strong ETags cannot notice a rewrite of the same size, so
+    /// authenticate or checksum data read in several ranges if that matters.
+    ///
+    /// OneDrive's download links expire within minutes to an hour. The read then fetches a new link for the same
+    /// version (two more requests) and returns a renewed handle in [`FileRange::handle`]; use it from then on.
+    ///
+    /// A server that ignores the range reports [`CloudError::UnsupportedRange`] instead of sending the whole file
+    /// through.
+    pub fn read_range(&self, file: &FileHandle, offset: u64, len: usize) -> BoxOperation<FileRange> {
+        let span = match Span::plan(&file.entry, offset, len, &self.config.limits) {
+            Ok(Some(span)) => span,
+            Ok(None) => return Box::new(Ready::ok(FileRange { data: Vec::new(), handle: None })),
+            Err(error) => return Box::new(Ready::err(error)),
+        };
+        let data = match self.connection.provider() {
+            ProviderKind::WebDav | ProviderKind::Nextcloud => dispatch(self.dav(), |dav| dav.read_range(file, span)),
+            ProviderKind::Dropbox => dropbox::read_range(&self.connection, &self.config, file, span),
+            ProviderKind::OneDrive => return onedrive::read_range(&self.connection, &self.config, file, span),
+            ProviderKind::GoogleDrive => gdrive::read_range(&self.connection, &self.config, file, span),
+            ProviderKind::Synology => synology::read_range(&self.connection, &self.config, file, span),
+        };
+        map(data, |data| FileRange { data, handle: None })
     }
 
     /// Whether this backend can enforce the requested condition for this payload.

@@ -23,6 +23,32 @@ pub mod synology;
 pub const BASE: &str = "https://dav.example.com/dav/";
 const SEGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'#').add(b'?').add(b'%').add(b'&').add(b'<').add(b'>').add(b'"');
 
+/// How a test server treats `Range`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ranges {
+    /// Answer with the whole file, as servers without range support do.
+    pub(crate) ignore: bool,
+    /// Read a last byte position of 0 as "to the end", as sabre/dav does.
+    pub(crate) zero_last_is_open: bool,
+}
+
+/// Answers a download of `data` the way a server that honors single byte ranges does: 206 with `Content-Range`, 416
+/// for a range that starts past the end, and `whole` (a 200) when the request has no `Range` or ranges are ignored.
+pub(crate) fn ranged(request: &HttpRequest, data: &[u8], ranges: Ranges, whole: HttpResponse) -> HttpResponse {
+    let Some(range) = request.header("Range").filter(|_| !ranges.ignore) else { return whole.with_body(data) };
+    assert_eq!(request.header("Accept-Encoding"), Some("identity"), "ranges count bytes of the unencoded file");
+    let (first, last) = range.strip_prefix("bytes=").and_then(|span| span.split_once('-')).expect("a single byte range");
+    let (first, last): (usize, usize) = (first.parse().expect("first byte"), last.parse().expect("last byte"));
+    assert!(first <= last, "{range}");
+    if first >= data.len() {
+        return HttpResponse::new(416).with_header("Content-Range", format!("bytes */{}", data.len()));
+    }
+    let last = if last == 0 && ranges.zero_last_is_open { data.len() - 1 } else { last.min(data.len() - 1) };
+    let mut partial = whole.with_header("Content-Range", format!("bytes {first}-{last}/{}", data.len())).with_body(&data[first..=last]);
+    partial.status = 206;
+    partial
+}
+
 #[derive(Clone, Debug)]
 enum Node {
     Dir,
@@ -40,6 +66,11 @@ pub struct MemoryDav {
     pub weak_etags: bool,
     /// Before each of the next N GETs, "another device" modifies the target file first.
     pub modify_before_get: u8,
+    /// Whether GET ignores `Range` and answers with the whole file, as servers without range support do.
+    pub ignore_ranges: bool,
+    /// Whether `Range: bytes=0-0` is answered with the whole file as partial content, as sabre/dav (Nextcloud,
+    /// ownCloud) does.
+    pub sabre_ranges: bool,
     /// Every request received, in order.
     pub requests: Vec<HttpRequest>,
     /// MKCOL under these directories always returns 405 (simulates servers such as Synology that also return 405 when
@@ -59,6 +90,8 @@ impl MemoryDav {
             authorization: authorization.into(),
             weak_etags: false,
             modify_before_get: 0,
+            ignore_ranges: false,
+            sabre_ranges: false,
             requests: Vec::new(),
             mkcol_forbidden_in: Vec::new(),
             next_version: 1,
@@ -266,7 +299,8 @@ impl MemoryDav {
                 if request.header("If-Match").is_some_and(|expected| expected != etag) {
                     return HttpResponse::new(412);
                 }
-                HttpResponse { status: 200, headers: vec![("ETag".into(), format!("v{version}"))], body: data.clone() }
+                let ranges = Ranges { ignore: self.ignore_ranges, zero_last_is_open: self.sabre_ranges };
+                ranged(request, data, ranges, HttpResponse::new(200).with_header("ETag", format!("v{version}")))
             }
             Some(Node::Dir) => HttpResponse::new(405),
             None => HttpResponse::new(404),

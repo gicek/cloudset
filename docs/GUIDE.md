@@ -2,8 +2,8 @@
 
 This guide walks through a typical integration: connect, store the connection, run file operations, handle conflicts
 and errors, and test without a network. The [README](../README.md) lists the executor contract,
-[Provider notes](PROVIDERS.md) describe each provider, and the [API reference](https://docs.rs/cloudset) documents every
-type.
+[Provider notes](PROVIDERS.md) describe each provider, the [Interface overview](API.md) lists every public item, and
+the [API reference](https://docs.rs/cloudset) documents each in full.
 
 ## The model
 
@@ -230,6 +230,8 @@ let connection = match run(synology::sign_in(sign_in.clone(), &config)) {
 | `stat(path)` | `Option<Entry>` | `None` when nothing is there |
 | `list(dir)` | `Vec<Entry>` | Direct children sorted by path; a missing directory is `NotFound` |
 | `read(path)` | `Option<File>` | Data and the metadata of the same version |
+| `open(path)` | `Option<FileHandle>` | Locates a file for `read_range`; `None` when nothing is there |
+| `read_range(&handle, offset, len)` | `FileRange` | One range of the file, in one request |
 | `write(path, data, precondition)` | `Entry` | Metadata after the write |
 | `create_dir(path)` | `()` | An existing directory counts as success |
 | `rename(from, to)` | `Entry` | Moves or renames; see provider-specific conflict handling |
@@ -283,9 +285,44 @@ recording the new location:
 
 To replace a file atomically, write the new content with `Precondition::Matches` instead.
 
+### Reading parts of a file
+
+`read` downloads a whole file. To read a large file piece by piece (playing a video, reading the index at the end of
+an archive), open it once and ask for ranges:
+
+```rust
+let Some(file) = run(client.open(RemotePath::parse("Videos/trip.mkv")?))? else { return Ok(()) };
+let size = file.entry().size;
+let mut file = file;
+let head = run(client.read_range(&file, 0, 64 * 1024))?;
+if let Some(renewed) = head.handle {
+    file = renewed; // OneDrive fetched a new download link
+}
+let tail = run(client.read_range(&file, 4_000_000_000, 1024 * 1024))?.data;
+```
+
+- `open` costs one request (on Google Drive, one per path segment). Keep the `FileHandle` while the file is in use:
+  every `read_range` is then a single request for exactly those bytes. A handle is plain data, has nothing to close,
+  and belongs to the connection it was opened on.
+- A range returns up to `len` bytes: fewer only at the end of the file, and none at or past it. `len` is bound by
+  `Limits::max_body_bytes`; a longer range reports `TooLarge` before anything is sent.
+- `StaleHandle` means the file was replaced since the handle was opened. Open it again and start over with what you
+  read from it. A deleted file reports `NotFound`.
+- OneDrive reads through a download link that expires within minutes to an hour. When the link is refused, the read
+  fetches a new one for the same version (two more requests) and returns a renewed handle in `FileRange::handle`.
+  Replace your handle with it; the old one would renew its link on every read.
+- How well a replaced file is noticed depends on the provider. WebDAV servers with strong ETags and Dropbox check the
+  version with every range. Every provider notices a changed size. OneDrive, Google Drive, Synology and WebDAV servers
+  without strong ETags cannot notice a rewrite of the same size, so data read in several ranges may mix two versions
+  there; authenticate or checksum it if that matters.
+- `UnsupportedRange` means the server ignored the range and answered with the whole file. Cloudset refuses that
+  instead of passing the file through, so a few bytes never cost a whole download. Fall back to `read` for files that
+  fit `Limits::max_body_bytes`.
+- Executors must send `Range` and `Accept-Encoding: identity` as given and must not ask for compression themselves.
+
 ### Large files
 
-Files are read and written as whole `Vec<u8>` values, so they must fit in memory.
+`read` and `write` handle whole `Vec<u8>` values, so the file must fit in memory; `read_range` has no such bound.
 
 - **Reads** are capped by `Limits::max_body_bytes`, 16 MiB by default; a larger file fails with `TooLarge`. Raise the
   limit for larger files, and make your executor read up to the same limit.
@@ -315,6 +352,8 @@ error type. A typical mapping for a user interface:
 | `OtpRequired` | Ask for the one-time code from the authenticator app and sign in again with it |
 | `Forbidden`, `NotFound` | Check the folder and permissions |
 | `PreconditionFailed` | Re-read and retry; another device wrote first |
+| `StaleHandle` | The file was replaced; open it again and read it from the start |
+| `UnsupportedRange` | The server cannot read parts of a file; use `read` for small files |
 | `UnsupportedPrecondition` | This provider cannot safely perform the requested automatic write |
 | `CommitUnconfirmed` | Read again and compare the content before updating sync state |
 | `QuotaExceeded` | The storage is full |
@@ -340,6 +379,7 @@ The [`ureq_executor`](../examples/ureq_executor.rs) (blocking) and [`reqwest_exe
 - does not follow redirects, store cookies or cache responses;
 - returns every status code, including 3xx, 4xx and 5xx, as an `HttpResponse`;
 - reads at most `Limits::max_body_bytes + 1` bytes of the body;
+- leaves `Range` and `Accept-Encoding` as given and asks for no compression itself;
 - never logs URLs, headers or bodies (the crate's own `Debug` output is redacted).
 
 Build the response with `HttpResponse::new(status).with_headers(headers).with_body(body)`.
@@ -373,6 +413,9 @@ assert_eq!(server.data("a.txt").as_deref(), Some(&b"x"[..]));
 
 - `MemoryDav` can simulate another device (`put_external`, `modify_before_get`), weak ETags (`weak_etags`) and servers
   that refuse `MKCOL` (`mkcol_forbidden_in`). `requests` records everything the crate sent.
+- Every server answers ranged reads with partial content; `ignore_ranges` makes it answer with the whole file,
+  `MemoryDav::sabre_ranges` reproduces Nextcloud's answer to `bytes=0-0`, and `MemoryCloud::expire_download_urls`
+  expires OneDrive's download links.
 - `testing::oauth::MemoryCloud::new(FakeProvider::Dropbox | OneDrive | GoogleDrive)` serves sign-in, token refresh and
   file APIs. `authorize(url)` plays the user on the authorization page and returns the callback URL;
   `expire_access_token()` forces a refresh; `races()` simulates concurrent writers and moves on Google Drive.

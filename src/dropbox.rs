@@ -13,12 +13,13 @@ use zeroize::Zeroizing;
 use crate::authorized::{Authorized, Next, Outgoing, Steps};
 use crate::client::ClientConfig;
 use crate::connection::Connection;
-use crate::entry::{Entry, File, Precondition, Revision};
+use crate::entry::{Entry, File, FileHandle, Locator, Precondition, Revision};
 use crate::error::CloudError;
 use crate::http::{HttpRequest, HttpResponse, Method, status_error};
 use crate::operation::BoxOperation;
 use crate::path::RemotePath;
 use crate::providers::{json_request, parse_utc};
+use crate::range::Span;
 
 const API: &str = "https://api.dropboxapi.com/2";
 const CONTENT: &str = "https://content.dropboxapi.com/2";
@@ -243,6 +244,75 @@ impl Steps for Read {
 
 pub(crate) fn read(connection: &Connection, config: &ClientConfig, path: RemotePath) -> BoxOperation<Option<File>> {
     op(Read { path }, connection, config)
+}
+
+struct Open {
+    path: RemotePath,
+}
+
+impl Steps for Open {
+    type Output = Option<FileHandle>;
+
+    fn first(&mut self) -> Result<Outgoing, CloudError> {
+        Ok(rpc("files/get_metadata", &json!({ "path": dropbox_path(&self.path) })))
+    }
+
+    fn next(&mut self, response: HttpResponse) -> Result<Next<Option<FileHandle>>, CloudError> {
+        match response.status {
+            200 => {
+                let entry = entry(&json_body(&response)?, self.path.clone())?;
+                if entry.is_dir {
+                    return Err(CloudError::InvalidResponse("expected a file"));
+                }
+                Ok(Next::Done(Some(FileHandle { entry, locator: Locator::Path })))
+            }
+            _ if is_not_found(&response) => Ok(Next::Done(None)),
+            _ => Err(error_for(&response)),
+        }
+    }
+}
+
+pub(crate) fn open(connection: &Connection, config: &ClientConfig, path: RemotePath) -> BoxOperation<Option<FileHandle>> {
+    op(Open { path }, connection, config)
+}
+
+/// `files/download` with `Range`. The `Dropbox-API-Result` header describes the file the bytes come from, so another
+/// `rev` than the handle's is noticed in the same request. Dropbox documents the header for downloads but not for
+/// partial ones, so a response without it is taken as it is.
+struct ReadRange {
+    path: RemotePath,
+    revision: Option<Revision>,
+    span: Span,
+}
+
+impl Steps for ReadRange {
+    type Output = Vec<u8>;
+
+    fn first(&mut self) -> Result<Outgoing, CloudError> {
+        let mut outgoing = content("files/download", &json!({ "path": dropbox_path(&self.path) }), Vec::new());
+        outgoing.request.headers.extend(self.span.headers());
+        Ok(outgoing)
+    }
+
+    fn next(&mut self, response: HttpResponse) -> Result<Next<Vec<u8>>, CloudError> {
+        match response.status {
+            200 | 206 => {
+                let metadata = response.header("Dropbox-API-Result").and_then(|text| serde_json::from_str::<Value>(text).ok());
+                if let Some(metadata) = metadata
+                    && file_entry(&metadata, self.path.clone())?.revision != self.revision
+                {
+                    return Err(CloudError::StaleHandle);
+                }
+                self.span.extract(response).map(Next::Done)
+            }
+            416 => self.span.extract(response).map(Next::Done),
+            _ => Err(error_for(&response)),
+        }
+    }
+}
+
+pub(crate) fn read_range(connection: &Connection, config: &ClientConfig, file: &FileHandle, span: Span) -> BoxOperation<Vec<u8>> {
+    op(ReadRange { path: file.entry.path.clone(), revision: file.entry.revision.clone(), span }, connection, config)
 }
 
 // MARK: - Writing

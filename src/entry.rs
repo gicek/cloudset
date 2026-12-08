@@ -1,5 +1,7 @@
 use std::time::SystemTime;
 
+use zeroize::Zeroizing;
+
 use crate::path::RemotePath;
 
 /// A version identifier from the remote (ETag / rev), stored and sent back verbatim and only compared for equality.
@@ -69,6 +71,60 @@ pub struct File {
 impl std::fmt::Debug for File {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("File").field("len", &self.data.len()).field("entry", &self.entry).finish()
+    }
+}
+
+/// A file located for ranged reads: what [`crate::Client::open`] returns and [`crate::Client::read_range`] takes.
+///
+/// It names one version of the file, as far as the provider can tell versions apart, and holds what the provider
+/// needs to read from it in a single request. It is plain data: nothing has to be closed, and it can be cloned and
+/// kept for as long as the file is in use. It belongs to the connection it was opened on.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileHandle {
+    pub(crate) entry: Entry,
+    pub(crate) locator: Locator,
+}
+
+/// How a provider finds the file again without resolving its path.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Locator {
+    /// The path itself (WebDAV, Dropbox, Synology).
+    Path,
+    /// OneDrive's pre-signed download URL, which is a credential and expires.
+    OneDrive(Zeroizing<String>),
+    /// The Google Drive file ID.
+    GoogleDrive(String),
+}
+
+impl FileHandle {
+    /// Metadata of the file when it was opened.
+    #[must_use]
+    pub fn entry(&self) -> &Entry {
+        &self.entry
+    }
+}
+
+/// The bytes [`crate::Client::read_range`] returns.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FileRange {
+    /// The bytes: as many as asked for, fewer only at the end of the file.
+    pub data: Vec<u8>,
+    /// A renewed handle for the same version of the file, when the provider's download link had expired and the read
+    /// fetched a new one (OneDrive). Use it for further reads; the old handle would renew its link on every read.
+    pub handle: Option<FileHandle>,
+}
+
+impl std::fmt::Debug for FileRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileRange").field("len", &self.data.len()).field("handle", &self.handle).finish()
+    }
+}
+
+/// `Debug` shows the entry only: the rest can be a pre-signed URL.
+impl std::fmt::Debug for FileHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileHandle").field("entry", &self.entry).finish_non_exhaustive()
     }
 }
 

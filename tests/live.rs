@@ -35,7 +35,7 @@ fn provider_round_trip() {
         }};
     }
     assert!(drive!(client.stat(path.clone())).unwrap().is_none());
-    let bytes = vec![0x53; 5 * 1024 * 1024 + 1];
+    let bytes: Vec<u8> = (0..5 * 1024 * 1024 + 1).map(|index| (index % 251) as u8).collect();
     let create = if client.supports_write_precondition(bytes.len(), &Precondition::Absent) {
         Precondition::Absent
     } else {
@@ -45,6 +45,12 @@ fn provider_round_trip() {
     let entry = drive!(client.write(path.clone(), bytes.clone(), create)).unwrap();
     let file = drive!(client.read(path.clone())).unwrap().unwrap();
     assert!(file.data == bytes);
+    let handle = drive!(client.open(path.clone())).unwrap().unwrap();
+    assert_eq!(handle.entry().size, Some(bytes.len() as u64));
+    assert!(drive!(client.read_range(&handle, 1_000_003, 4096)).unwrap().data == bytes[1_000_003..][..4096]);
+    assert!(drive!(client.read_range(&handle, 0, 1)).unwrap().data == bytes[..1]);
+    assert!(drive!(client.read_range(&handle, bytes.len() as u64 - 10, 4096)).unwrap().data == bytes[bytes.len() - 10..]);
+    assert!(drive!(client.read_range(&handle, bytes.len() as u64, 4096)).unwrap().data.is_empty());
     if let Some(revision) = entry.revision {
         assert_eq!(file.entry.revision, Some(revision.clone()));
         let check = Precondition::Matches(revision);

@@ -59,7 +59,7 @@ mod files;
 pub mod quickconnect;
 mod session;
 
-pub(crate) use files::{create_dir, delete, list, read, rename, revoke, stat, supports_write_precondition, write};
+pub(crate) use files::{create_dir, delete, list, open, read, read_range, rename, revoke, stat, supports_write_precondition, write};
 #[cfg(doc)]
 use quickconnect::Resolution;
 use quickconnect::{QuickConnectId, Region};

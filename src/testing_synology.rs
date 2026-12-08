@@ -133,6 +133,8 @@ pub struct MemorySynology {
     pub move_polls: u16,
     /// Before each of the next N downloads, "another device" modifies the target file first.
     pub modify_before_download: u8,
+    /// Whether downloads ignore `Range` and answer with the whole file.
+    pub ignore_ranges: bool,
     /// The next download finds its session expired.
     pub expire_before_download: bool,
     /// Uploads report success but store nothing.
@@ -173,6 +175,7 @@ impl MemorySynology {
             otp_code: None,
             move_polls: 1,
             modify_before_download: 0,
+            ignore_ranges: false,
             expire_before_download: false,
             lose_uploads: false,
             fail_renames: false,
@@ -355,7 +358,7 @@ impl MemorySynology {
             ("SYNO.FileStation.List", "getinfo") => self.getinfo(&params),
             ("SYNO.FileStation.List", "list") => self.list(&params),
             ("SYNO.FileStation.List", "list_share") => self.list_share(&params),
-            ("SYNO.FileStation.Download", "download") => self.download(&params),
+            ("SYNO.FileStation.Download", "download") => self.download(&params, request),
             ("SYNO.FileStation.Upload", "upload") => self.upload(&params),
             ("SYNO.FileStation.CreateFolder", "create") => self.create_folder(&params),
             ("SYNO.FileStation.Delete", "delete") => self.delete(&params),
@@ -448,7 +451,7 @@ impl MemorySynology {
         reply(json!({ "total": shares.len(), "offset": offset, "shares": page }))
     }
 
-    fn download(&mut self, params: &Params) -> HttpResponse {
+    fn download(&mut self, params: &Params, request: &HttpRequest) -> HttpResponse {
         let path = params.list("path").pop().unwrap_or_default();
         if std::mem::take(&mut self.expire_before_download) {
             self.expire_sessions();
@@ -461,7 +464,8 @@ impl MemorySynology {
         }
         match self.nodes.get(&split(&path)) {
             Some(Node::File { data, .. }) => {
-                HttpResponse::new(200).with_header("Content-Type", "application/octet-stream").with_body(data.clone())
+                let whole = HttpResponse::new(200).with_header("Content-Type", "application/octet-stream");
+                super::ranged(request, data, super::Ranges { ignore: self.ignore_ranges, ..Default::default() }, whole)
             }
             Some(Node::Dir) => failure(400),
             None => failure(408),

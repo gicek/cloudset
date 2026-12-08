@@ -11,6 +11,7 @@ is for when you need to know exactly what goes over the wire.
 | Access scopes | `Full` | `Full` (a root folder) | `AppFolder`, `Full` | `AppFolder`, `Full` | `AppFolder`, `Full` |
 | Version (`Revision`) | `getetag` from `PROPFIND` | None | `rev` | `eTag` | `headRevisionId` |
 | Conditional writes | Strong ETag for `Matches`; `If-None-Match: *` for `Absent` | `Absent` only (upload without `overwrite`) | Upload `mode` | `Matches` for single-request uploads only; `Absent` uses `conflictBehavior=fail` | Both strict conditions return `UnsupportedPrecondition` |
+| Ranged reads | `GET` with `Range`; `If-Match` with a strong ETag | `Download` with `Range` | `files/download` with `Range`; `rev` checked | `Range` on the pre-signed `downloadUrl` | `alt=media` with `Range`, by file ID |
 | Large uploads | One `PUT` | One multipart `POST` | Upload session | Upload session | Resumable upload |
 | Move or rename | `MOVE`, `Overwrite: F` | `Rename`, or a `CopyMove` task | `files/move_v2` | `PATCH` with `parentReference` | `PATCH` with `addParents` / `removeParents` |
 | Missing parent on write | `NotFound` | `NotFound` | Created | Created | Created |
@@ -25,6 +26,10 @@ race may leave the move unconfirmed.
   because servers do not always write it the same way.
 - **Reads** bind metadata to the body with a strong ETag and conditional GET. Without a strong ETag, content is
   returned with its actual length and without a revision or modification time.
+- **Ranged reads** are one `GET` with `Range`. A handle with a strong ETag sends it as `If-Match`, and a 412 reports
+  `StaleHandle`; without one, only the total size in `Content-Range` is compared. A server that answers 200 reports
+  `UnsupportedRange`. sabre/dav, and so Nextcloud and ownCloud, answers `Range: bytes=0-0` with the whole file, and
+  sends a file of unknown size whole; the first byte alone is therefore requested as `bytes=0-1`.
 - **Writes** send the precondition with PUT. Weak or malformed ETags cannot authorize a replacement. For payloads
   within the read budget, the client checks the remote content before handing a revision to the caller. A committed
   write whose verification fails reports `CommitUnconfirmed`. Larger writes return an acknowledgement without a revision.
@@ -70,6 +75,10 @@ DSM user needs the File Station application permission.
 - **No version identifier**: entries have no `revision`. Reads look the file up before and after the download; when size
   or modification time changed, they download the newer version (three downloads at most, then `PreconditionFailed`).
   Modification times have whole seconds, so a rewrite of the same size within one second goes unnoticed.
+- **Ranged reads** send the same `SYNO.FileStation.Download` request with a `Range` header and expect partial
+  content. Synology's API guide does not mention ranges; a device that ignores them reports `UnsupportedRange`. Only
+  the total size in `Content-Range` is compared with the handle. A session that expired is renewed and
+  the range read again, as for every request.
 - **Writes** are one multipart upload with `create_parents=false`. `Absent` leaves out `overwrite`, so DSM refuses an
   existing file (1805, `PreconditionFailed`); `None` sends `overwrite=true`; `Matches` returns `UnsupportedPrecondition`
   before anything is sent. The written file is looked up afterwards; if that fails, `CommitUnconfirmed`.
@@ -142,6 +151,8 @@ through it.
 
 - Paths are relative to the app folder or the drive root. The version is `rev`; download results and upload responses
   agree on it.
+- Ranged reads call `files/download` with `Range`. When the response carries `Dropbox-API-Result`, its `rev` must be
+  the handle's, or the read reports `StaleHandle`.
 - Conditional writes use the upload `mode` (`update`, `add` or `overwrite`) with `strict_conflict`, so `update` also
   fails when the file was deleted.
 - Files over the chunk size (a multiple of 4 MiB, at most 150 MB) use `upload_session/start`, `append_v2` and `finish`;
@@ -157,6 +168,12 @@ through it.
   addressed by path. The version is `eTag`.
 - Reads download the pre-signed `downloadUrl` without credentials, then check the `eTag` again (retried up to three
   times).
+- `open` keeps the `downloadUrl`, and ranged reads send `Range` to it, as Graph requires (not to `/content`), without
+  credentials and without asking Graph again. Graph keeps the URL valid for a short time only, from minutes to an
+  hour, and does not document what an expired one answers. When the URL is refused, the read fetches the metadata
+  again: the same `eTag` gives a new URL, which is tried once and returned in a renewed handle; another `eTag` reports
+  `StaleHandle`. Only the total size in `Content-Range` is compared with the handle otherwise. Graph may ignore a
+  range it cannot serve and send the whole file, which reports `UnsupportedRange`.
 - Small writes use PUT. Larger writes use an upload session with fragments aligned to 320 KiB and strictly below
   60 MiB. A session cannot protect `Matches` through commit, so Cloudset rejects that condition before upload.
 - `Matches` sends the `eTag` as it was returned, quoted or bare; a wildcard, a weak tag or a list is refused before
@@ -179,6 +196,9 @@ through it.
   (intermediate segments match folders only). Among items with the same name, the oldest (creation time, then ID) always
   wins, in listings too.
 - The version is `headRevisionId`. Reads download `alt=media` and check the version again (retried up to three times).
+- `open` resolves the path once and keeps the file ID; ranged reads download `alt=media` with `Range` by ID. Only the
+  total size in `Content-Range` is compared with the handle: downloading a revision by its ID only works for
+  revisions kept forever, so the handle's `headRevisionId` cannot be asked for.
 - Path-based creation and revision replacement cannot enforce atomic preconditions here. Both `Absent` and `Matches`
   return `UnsupportedPrecondition` before any network request. Use an application-specific conflict workflow or
   explicitly request an unconditional write. Historical revisions are never replayed as conflict compensation.

@@ -13,11 +13,12 @@ use zeroize::Zeroizing;
 use crate::authorized::{Next, Outgoing, Steps};
 use crate::client::ClientConfig;
 use crate::connection::{Connection, Endpoint};
-use crate::entry::{Entry, File, Precondition};
+use crate::entry::{Entry, File, FileHandle, Locator, Precondition};
 use crate::error::CloudError;
 use crate::http::{HttpResponse, Method, status_error};
 use crate::operation::{BoxOperation, Done, Operation, Ready, Step};
 use crate::path::RemotePath;
+use crate::range::Span;
 use crate::synology::api::{self, ADDITIONAL, NO_SUCH_FILE, Reply};
 use crate::synology::session::op;
 
@@ -335,6 +336,68 @@ pub(crate) fn read(connection: &Connection, config: &ClientConfig, path: RemoteP
         return Box::new(Ready::err(CloudError::InvalidPath));
     }
     steps(connection, config, |folder| Read { folder, path, attempts: 0, state: ReadState::Info })
+}
+
+struct Open {
+    folder: Folder,
+    path: RemotePath,
+}
+
+impl Steps for Open {
+    type Output = Option<FileHandle>;
+
+    fn first(&mut self) -> Result<Outgoing, CloudError> {
+        self.folder.info(&self.path)
+    }
+
+    fn next(&mut self, response: HttpResponse) -> Result<Next<Option<FileHandle>>, CloudError> {
+        match info_result(&response, &self.path)? {
+            Some(entry) if entry.is_dir => Err(CloudError::InvalidResponse("expected a file")),
+            entry => Ok(Next::Done(entry.map(|entry| FileHandle { entry, locator: Locator::Path }))),
+        }
+    }
+}
+
+pub(crate) fn open(connection: &Connection, config: &ClientConfig, path: RemotePath) -> BoxOperation<Option<FileHandle>> {
+    steps(connection, config, |folder| Open { folder, path })
+}
+
+/// The download request of [`Read`] with `Range`. File Station names no version, so only a changed size gives another
+/// one away. A session that expired answers with an error envelope, which the driver handles like for any request.
+struct ReadRange {
+    folder: Folder,
+    entry: Entry,
+    span: Span,
+}
+
+impl Steps for ReadRange {
+    type Output = Vec<u8>;
+
+    fn first(&mut self) -> Result<Outgoing, CloudError> {
+        let mut params = api::call(DOWNLOAD, 2, "download");
+        let path = self.folder.absolute(&self.entry.path);
+        params.extend([("path".into(), api::json_list(&[&path])), ("mode".into(), "download".into())]);
+        let mut request = api::get(&self.folder.endpoint, &params)?;
+        request.headers.extend(self.span.headers());
+        Ok(Outgoing::authorized(request))
+    }
+
+    fn next(&mut self, response: HttpResponse) -> Result<Next<Vec<u8>>, CloudError> {
+        match response.status {
+            // Either the error envelope of a failed download, or the whole file from a server that ignores ranges.
+            200 => match download_error(&response, &self.entry) {
+                Some(NO_SUCH_FILE) => Err(CloudError::NotFound),
+                Some(code) => Err(api::file_error(code)),
+                None => self.span.extract(response).map(Next::Done),
+            },
+            status if Span::answers(status) => self.span.extract(response).map(Next::Done),
+            _ => Err(status_error(&response)),
+        }
+    }
+}
+
+pub(crate) fn read_range(connection: &Connection, config: &ClientConfig, file: &FileHandle, span: Span) -> BoxOperation<Vec<u8>> {
+    steps(connection, config, |folder| ReadRange { folder, entry: file.entry.clone(), span })
 }
 
 // MARK: - Writing

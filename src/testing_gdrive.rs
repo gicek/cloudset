@@ -60,6 +60,8 @@ pub(super) struct Store {
     pub races: Races,
     /// Mirrors `MemoryCloud::modify_before_download`.
     pub(super) modify_before_download: u8,
+    /// Mirrors `MemoryCloud::ignore_ranges`.
+    pub(super) ignore_ranges: bool,
 }
 
 fn response(status: u16, body: Value) -> HttpResponse {
@@ -154,7 +156,7 @@ impl Store {
             ROOT.to_owned(),
             Item { name: "My Drive".into(), parent: String::new(), is_dir: true, revisions: Vec::new(), created: 0, by_app: false },
         );
-        Self { items, sessions: HashMap::new(), next: 1, races: Races::default(), modify_before_download: 0 }
+        Self { items, sessions: HashMap::new(), next: 1, races: Races::default(), modify_before_download: 0, ignore_ranges: false }
     }
 
     fn id(&self, id: &str) -> String {
@@ -357,7 +359,12 @@ impl Store {
                     self.add_revision(&id, b"changed elsewhere".to_vec());
                 }
                 match self.items[&id].revisions.last() {
-                    Some((_, data)) => HttpResponse { status: 200, headers: Vec::new(), body: data.clone() },
+                    Some((_, data)) => super::super::ranged(
+                        request,
+                        data,
+                        super::super::Ranges { ignore: self.ignore_ranges, ..Default::default() },
+                        HttpResponse::new(200),
+                    ),
                     None => error(403, "fileNotDownloadable"),
                 }
             }

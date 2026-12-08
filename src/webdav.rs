@@ -10,12 +10,13 @@ use url::Url;
 
 use crate::client::ClientConfig;
 use crate::connection::{Connection, Endpoint};
-use crate::entry::{Entry, File, Precondition, Revision};
+use crate::entry::{Entry, File, FileHandle, Locator, Precondition, Revision};
 use crate::error::CloudError;
 use crate::http::{HttpRequest, HttpResponse, Method, status_error};
 use crate::multistatus::{self, DavEntry};
 use crate::operation::{BoxOperation, Call, CallStep, Done, Operation, Ready, Single, Step};
 use crate::path::RemotePath;
+use crate::range::Span;
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>"#;
 /// Maximum retries when the file changes during a read.
@@ -156,6 +157,36 @@ impl Dav {
 
     pub(crate) fn read(&self, path: RemotePath) -> BoxOperation<Option<File>> {
         Box::new(Read { dav: self.clone(), path, attempts: 0, state: ReadState::Start })
+    }
+
+    pub(crate) fn open(&self, path: RemotePath) -> BoxOperation<Option<FileHandle>> {
+        let call = match self.propfind(&path, "0", false) {
+            Ok(call) => call,
+            Err(error) => return Box::new(Ready::err(error)),
+        };
+        let dav = self.clone();
+        Box::new(Single::new(call, move |response| match dav.stat_result(&path, &response)? {
+            Some(entry) if entry.is_dir => Err(CloudError::InvalidResponse("expected a file")),
+            entry => Ok(entry.map(|entry| FileHandle { entry, locator: Locator::Path })),
+        }))
+    }
+
+    /// One `GET` with `Range`. A strong ETag goes into `If-Match`, so the server refuses to mix versions; without
+    /// one, only a changed size gives another version away.
+    pub(crate) fn read_range(&self, file: &FileHandle, span: Span) -> BoxOperation<Vec<u8>> {
+        let mut headers = Vec::from(span.headers());
+        if let Some(revision) = file.entry.revision.as_ref().filter(|revision| revision.is_strong_etag()) {
+            headers.push(("If-Match".into(), revision.as_str().to_owned()));
+        }
+        let request = match self.request(Method::Get, &file.entry.path, false, headers, Vec::new()) {
+            Ok(request) => request,
+            Err(error) => return Box::new(Ready::err(error)),
+        };
+        Box::new(Single::new(self.call(request), move |response| match response.status {
+            status if Span::answers(status) => span.extract(response),
+            412 => Err(CloudError::StaleHandle),
+            _ => Err(status_error(&response)),
+        }))
     }
 
     pub(crate) fn write(&self, path: RemotePath, data: Vec<u8>, precondition: Precondition) -> BoxOperation<Entry> {

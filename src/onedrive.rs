@@ -17,12 +17,13 @@ use zeroize::Zeroizing;
 use crate::authorized::{Authorized, Next, Outgoing, Steps};
 use crate::client::ClientConfig;
 use crate::connection::{AccessScope, Connection};
-use crate::entry::{Entry, File, Precondition, Revision};
+use crate::entry::{Entry, File, FileHandle, FileRange, Locator, Precondition, Revision};
 use crate::error::CloudError;
 use crate::http::{HttpRequest, HttpResponse, Method, status_error};
 use crate::operation::{BoxOperation, Ready};
 use crate::path::RemotePath;
 use crate::providers::{json_request, parse_utc};
+use crate::range::Span;
 
 const GRAPH: &str = "https://graph.microsoft.com/v1.0/me/drive";
 const SELECT: &str = "$select=name,size,eTag,lastModifiedDateTime,folder,file";
@@ -274,6 +275,116 @@ pub(crate) fn read(connection: &Connection, config: &ClientConfig, path: RemoteP
         return Box::new(Ready::err(CloudError::InvalidPath));
     }
     op(Drive::of(connection).map(|drive| Read { drive, path, attempts: 0, state: ReadState::Metadata }), connection, config)
+}
+
+struct Open {
+    drive: Drive,
+    path: RemotePath,
+}
+
+impl Steps for Open {
+    type Output = Option<FileHandle>;
+
+    /// No `$select`, as in [`Read::metadata_request`]: the download URL only comes with the default response.
+    fn first(&mut self) -> Result<Outgoing, CloudError> {
+        Ok(get(self.drive.url(&self.path, "")))
+    }
+
+    fn next(&mut self, response: HttpResponse) -> Result<Next<Option<FileHandle>>, CloudError> {
+        match response.status {
+            200 => {}
+            404 => return Ok(Next::Done(None)),
+            _ => return Err(error_for(&response)),
+        }
+        let item = json_body(&response)?;
+        let entry = entry(&item, self.path.clone());
+        if entry.is_dir {
+            return Err(CloudError::InvalidResponse("expected a file"));
+        }
+        let url = item.get("@microsoft.graph.downloadUrl").and_then(Value::as_str).ok_or(CloudError::InvalidResponse("download url"))?;
+        Ok(Next::Done(Some(FileHandle { entry, locator: Locator::OneDrive(Zeroizing::new(url.to_owned())) })))
+    }
+}
+
+pub(crate) fn open(connection: &Connection, config: &ClientConfig, path: RemotePath) -> BoxOperation<Option<FileHandle>> {
+    op(Drive::of(connection).map(|drive| Open { drive, path }), connection, config)
+}
+
+enum RangeState {
+    /// The ranged `GET` is out; `renewed` once the link was fetched again.
+    Download { renewed: bool },
+    /// The link was refused: the metadata is out again for a new one.
+    Renew,
+}
+
+/// One `GET` of the handle's pre-signed URL with `Range`, as Graph documents for partial downloads. The URL is the
+/// credential, and Graph promises it for a short time only ("might expire within minutes", an hour at most). What an
+/// expired one answers is not documented, so any refusal has the metadata fetched again: the same `eTag` gives a new
+/// URL for the same version, which is tried once and handed back in a renewed handle.
+struct ReadRange {
+    drive: Drive,
+    file: FileHandle,
+    url: Zeroizing<String>,
+    span: Span,
+    state: RangeState,
+    renewed: Option<FileHandle>,
+}
+
+impl ReadRange {
+    fn download(&self) -> Outgoing {
+        let mut request = HttpRequest::new(Method::Get, self.url.as_str());
+        request.headers.extend(self.span.headers());
+        Outgoing::anonymous(request)
+    }
+}
+
+impl Steps for ReadRange {
+    type Output = FileRange;
+
+    fn first(&mut self) -> Result<Outgoing, CloudError> {
+        Ok(self.download())
+    }
+
+    fn next(&mut self, response: HttpResponse) -> Result<Next<FileRange>, CloudError> {
+        match std::mem::replace(&mut self.state, RangeState::Renew) {
+            RangeState::Download { renewed } => match response.status {
+                status if Span::answers(status) => {
+                    let data = self.span.extract(response)?;
+                    Ok(Next::Done(FileRange { data, handle: self.renewed.take() }))
+                }
+                400 | 401 | 403 | 404 | 410 if !renewed => Ok(Next::Request(get(self.drive.url(&self.file.entry.path, "")))),
+                _ => Err(presigned_error(&response)),
+            },
+            RangeState::Renew => {
+                match response.status {
+                    200 => {}
+                    404 => return Err(CloudError::NotFound),
+                    _ => return Err(error_for(&response)),
+                }
+                let item = json_body(&response)?;
+                let current = entry(&item, self.file.entry.path.clone());
+                if current.is_dir || current.revision.is_none() || current.revision != self.file.entry.revision {
+                    return Err(CloudError::StaleHandle);
+                }
+                let url =
+                    item.get("@microsoft.graph.downloadUrl").and_then(Value::as_str).ok_or(CloudError::InvalidResponse("download url"))?;
+                self.url = Zeroizing::new(url.to_owned());
+                self.renewed = Some(FileHandle { entry: self.file.entry.clone(), locator: Locator::OneDrive(self.url.clone()) });
+                self.state = RangeState::Download { renewed: true };
+                Ok(Next::Request(self.download()))
+            }
+        }
+    }
+}
+
+pub(crate) fn read_range(connection: &Connection, config: &ClientConfig, file: &FileHandle, span: Span) -> BoxOperation<FileRange> {
+    let Locator::OneDrive(url) = &file.locator else { return Box::new(Ready::err(CloudError::StaleHandle)) };
+    let state = RangeState::Download { renewed: false };
+    op(
+        Drive::of(connection).map(|drive| ReadRange { drive, file: file.clone(), url: url.clone(), span, state, renewed: None }),
+        connection,
+        config,
+    )
 }
 
 // MARK: - Writing

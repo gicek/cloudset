@@ -26,6 +26,13 @@ pub enum CloudError {
     /// A mutation may have committed, but its outcome could not be verified. Reconcile before retrying.
     #[error("remote commit could not be confirmed")]
     CommitUnconfirmed,
+    /// A [`crate::FileHandle`] no longer reads the file it was opened for: the file was replaced or changed. Open it
+    /// again and start over with what was read from it.
+    #[error("file handle is stale")]
+    StaleHandle,
+    /// The server ignored the byte range and answered with the whole file. Nothing was returned.
+    #[error("byte ranges are unsupported")]
+    UnsupportedRange,
     /// The storage is full.
     #[error("storage quota exceeded")]
     QuotaExceeded,

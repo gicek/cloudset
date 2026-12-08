@@ -28,10 +28,10 @@ already use.
 
 ```toml
 [dependencies]
-cloudset = "0.4"
+cloudset = "0.5"
 
 [dev-dependencies]
-cloudset = { version = "0.4", features = ["testing"] }
+cloudset = { version = "0.5", features = ["testing"] }
 ```
 
 | Feature | Default | What it adds |
@@ -56,8 +56,10 @@ let entry = loop {
 };
 ```
 
-- Every file operation returns an `Operation`: `stat`, `list`, `read`, `write`, `create_dir`, `rename`, `delete` and
-  `revoke`.
+- Every file operation returns an `Operation`: `stat`, `list`, `read`, `open`, `read_range`, `write`, `create_dir`,
+  `rename`, `delete` and `revoke`.
+- `open` locates a file and `read_range` then reads any part of it with one request, so a large file can be read piece
+  by piece without downloading it.
 - OAuth drivers should call `operation.take_connection()` after each advance and persist updates before sending the next
   request. Successful operations also return any outstanding update in `Done.connection`.
 - `Connection::to_bytes` and `Connection::from_bytes` turn a connection into an opaque, versioned blob for the system
@@ -68,6 +70,7 @@ let entry = loop {
 ## Documentation
 
 - [API reference](https://docs.rs/cloudset)
+- [Interface overview](docs/API.md): every public type and function on one page, with its signature.
 - [Usage guide](docs/GUIDE.md): connections, sign-in, conflicts, large files, errors, writing an executor, composite
   operations and testing.
 - [Provider notes](docs/PROVIDERS.md): how each provider maps paths, versions, conditional writes, uploads and moves.
@@ -97,6 +100,8 @@ The code that sends requests is yours, so it has to keep a few promises:
   downgrades from HTTPS to HTTP. Store no cookies and use no cache.
 - Return every status code as an `HttpResponse`, errors included.
 - Read at most `Limits::max_body_bytes + 1` bytes of a body; cloudset reports anything longer as `TooLarge`.
+- Leave `Range` and `Accept-Encoding` as given, and do not ask for compression yourself: a ranged read asks for
+  `identity`, because a range of a compressed body is not a range of the file.
 - Keep transport failures (offline, timeout, TLS) in your own error type; they never enter cloudset.
 - **Pinned certificates**: `Connection::certificate_pin()` returns a certificate the user confirmed (SHA-256 of the leaf
   certificate DER) and the origin it covers. For a covered request (`CertificatePin::applies_to`), run system validation
@@ -123,10 +128,11 @@ Synology only offer `Full`. [Provider notes](docs/PROVIDERS.md#access-scopes) ex
 cloudset is built for apps that keep their own files in the user's cloud storage: documents, settings, sync data and
 backups. It deliberately leaves out:
 
-- **Streaming.** Files are read and written as whole `Vec<u8>` values. Reads are capped by `Limits::max_body_bytes`
-  (16 MiB by default; raise it for larger files). Writes have no size cap: on Dropbox, OneDrive and Google Drive, files
-  larger than `Limits::upload_chunk_bytes` (10 MiB by default) go up in pieces through an upload session, so the
-  providers' single-request limits do not apply.
+- **Streaming bodies.** Every request and response body is a whole `Vec<u8>`. `read` returns a whole file, capped by
+  `Limits::max_body_bytes` (16 MiB by default; raise it for larger files); `read_range` returns one range of a file of
+  any size, with the same cap on the range. Files are written whole, without a size cap: on Dropbox, OneDrive and
+  Google Drive, files larger than `Limits::upload_chunk_bytes` (10 MiB by default) go up in pieces through an upload
+  session, so the providers' single-request limits do not apply.
 - **Resuming after a transport failure.** Re-read the destination before restarting a mutation whose response was lost.
   The server may already have committed it.
 - **Browsing features.** No search, sharing, thumbnails, quotas, trash or change feeds.

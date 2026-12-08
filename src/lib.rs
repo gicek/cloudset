@@ -67,6 +67,7 @@ mod onedrive;
 mod operation;
 mod path;
 mod providers;
+mod range;
 pub mod synology;
 #[cfg(feature = "testing")]
 #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
@@ -75,7 +76,7 @@ mod webdav;
 
 pub use client::{Client, ClientConfig};
 pub use connection::{AccessScope, CertificatePin, Connection, Endpoint, PinnedCertificate, ProviderKind, Transport};
-pub use entry::{Entry, File, Precondition, Revision};
+pub use entry::{Entry, File, FileHandle, FileRange, Precondition, Revision};
 pub use error::CloudError;
 pub use http::{HttpRequest, HttpResponse, Limits, Method};
 pub use oauth::{Authorization, DropboxAppRequest, OAuthClient};

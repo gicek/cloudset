@@ -33,12 +33,13 @@ use zeroize::Zeroizing;
 use crate::authorized::{Authorized, Next, Outgoing, Steps};
 use crate::client::ClientConfig;
 use crate::connection::Connection;
-use crate::entry::{Entry, File, Precondition, Revision};
+use crate::entry::{Entry, File, FileHandle, Locator, Precondition, Revision};
 use crate::error::CloudError;
 use crate::http::{HttpRequest, HttpResponse, Method, retry_after, status_error};
 use crate::operation::{BoxOperation, Ready};
 use crate::path::RemotePath;
 use crate::providers::{json_request, parse_utc};
+use crate::range::Span;
 
 mod upload;
 mod walk;
@@ -437,6 +438,63 @@ pub(crate) fn read(connection: &Connection, config: &ClientConfig, path: RemoteP
         connection,
         config,
     )
+}
+
+struct Open {
+    walk: Walk,
+    path: RemotePath,
+}
+
+impl Steps for Open {
+    type Output = Option<FileHandle>;
+
+    fn first(&mut self) -> Result<Outgoing, CloudError> {
+        first_request(self.walk.step())
+    }
+
+    fn next(&mut self, response: HttpResponse) -> Result<Next<Option<FileHandle>>, CloudError> {
+        match self.walk.receive(response)? {
+            Walked::Send(outgoing) => Ok(Next::Request(outgoing)),
+            Walked::Found { item: None, .. } => Ok(Next::Done(None)),
+            Walked::Found { item: Some(item), .. } if item.is_dir => Err(CloudError::InvalidResponse("expected a file")),
+            Walked::Found { item: Some(item), .. } => {
+                Ok(Next::Done(Some(FileHandle { entry: item.entry(self.path.clone()), locator: Locator::GoogleDrive(item.id) })))
+            }
+        }
+    }
+}
+
+pub(crate) fn open(connection: &Connection, config: &ClientConfig, path: RemotePath) -> BoxOperation<Option<FileHandle>> {
+    op(Drive::of(connection, config).map(|drive| Open { walk: drive.walk(&path, false), path }), connection, config)
+}
+
+/// `alt=media` with `Range`, by file ID: the path is not resolved again. Drive names no version in the response, so
+/// only a changed size gives another one away.
+struct ReadRange {
+    id: String,
+    span: Span,
+}
+
+impl Steps for ReadRange {
+    type Output = Vec<u8>;
+
+    fn first(&mut self) -> Result<Outgoing, CloudError> {
+        let mut outgoing = download(file_url(API, &self.id, "?alt=media"));
+        outgoing.request.headers.extend(self.span.headers());
+        Ok(outgoing)
+    }
+
+    fn next(&mut self, response: HttpResponse) -> Result<Next<Vec<u8>>, CloudError> {
+        match response.status {
+            status if Span::answers(status) => self.span.extract(response).map(Next::Done),
+            _ => Err(error_for(&response)),
+        }
+    }
+}
+
+pub(crate) fn read_range(connection: &Connection, config: &ClientConfig, file: &FileHandle, span: Span) -> BoxOperation<Vec<u8>> {
+    let Locator::GoogleDrive(id) = &file.locator else { return Box::new(Ready::err(CloudError::StaleHandle)) };
+    op(Ok(ReadRange { id: id.clone(), span }), connection, config)
 }
 
 // MARK: - Writing

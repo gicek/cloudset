@@ -4,6 +4,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
+Reads parts of a file on every provider, so large files can be read piece by piece without downloading them.
+
+### Added
+
+- `Client::open` locates a file and returns a `FileHandle`; `Client::read_range` reads up to `len` bytes at an offset
+  with a single request and returns a `FileRange`: `Range` on WebDAV and Nextcloud (`If-Match` with a strong ETag),
+  Synology (`SYNO.FileStation.Download`), Dropbox (`files/download`, checking `rev`), OneDrive (the pre-signed
+  download URL) and Google Drive (`alt=media` by file ID). A range is bound by `Limits::max_body_bytes`.
+- OneDrive download links expire within minutes to an hour: a read whose link is refused fetches a new one for the
+  same version and returns a renewed handle in `FileRange::handle`.
+- The first byte alone is requested as `bytes=0-1`, because sabre/dav (Nextcloud, ownCloud) answers `bytes=0-0` with
+  the whole file.
+- `CloudError::StaleHandle`: the file behind a handle was replaced; open it again.
+- `CloudError::UnsupportedRange`: the server ignored the range and answered with the whole file, which is refused
+  instead of passed through.
+- Testing: every in-memory server answers ranged reads; `ignore_ranges` makes it ignore them,
+  `MemoryDav::sabre_ranges` reproduces sabre/dav's answer to `bytes=0-0`, and `MemoryCloud::expire_download_urls`
+  expires OneDrive's download links.
+- `docs/API.md`: every public type and function on one page, with its signature.
+
+### Changed
+
+- Executor contract: send `Range` and `Accept-Encoding` as given and do not ask for compression. Ranged reads send
+  `Accept-Encoding: identity`.
+- Requires `serde_json` 1.0.157 or later, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 ## [0.4.1] - 2026-11-25
 
 Lets Synology users pick or create a folder after signing in, instead of naming one first.
@@ -231,7 +259,8 @@ This release changes the public API; see "Changed" for the migration.
 - Nextcloud: Login Flow v2 (`begin_login` / `poll_login`, looking up the user ID for the WebDAV address) and revocation of
   the app password.
 
-[Unreleased]: https://github.com/gicek/cloudset/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/gicek/cloudset/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/gicek/cloudset/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/gicek/cloudset/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/gicek/cloudset/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/gicek/cloudset/compare/v0.2.0...v0.3.0
