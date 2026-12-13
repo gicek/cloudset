@@ -3,7 +3,9 @@
 How cloudset maps its operations onto each provider. The [README](../README.md) describes the shared contract; this page
 is for when you need to know exactly what goes over the wire.
 
-## Overview
+See [SMB](SMB.md) for the optional stateful client, its root modes, security settings and file semantics.
+
+## HTTP overview
 
 | | WebDAV / Nextcloud | Synology | Dropbox | OneDrive | Google Drive |
 | --- | --- | --- | --- | --- | --- |

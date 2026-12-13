@@ -307,3 +307,7 @@ impl MemoryDav {
         }
     }
 }
+
+#[cfg(feature = "smb")]
+#[path = "testing_smb.rs"]
+pub mod smb;

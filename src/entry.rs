@@ -90,6 +90,8 @@ pub struct FileHandle {
 pub(crate) enum Locator {
     /// The path itself (WebDAV, Dropbox, Synology).
     Path,
+    #[cfg(feature = "smb")]
+    Smb(std::sync::Arc<()>),
     /// OneDrive's pre-signed download URL, which is a credential and expires.
     OneDrive(Zeroizing<String>),
     /// The Google Drive file ID.

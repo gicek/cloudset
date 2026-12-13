@@ -4,6 +4,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
+### Added
+
+- Optional [SMB 2.1 and 3.x client](docs/SMB.md) with share discovery, configurable roots, ranged reads,
+  chunked writes, directory management, signing and encryption. The default HTTP API is unchanged.
+- Start at the server share list, a share root or a subdirectory. Use `SmbDriver` with caller-owned
+  sockets or supply an async transport to `SmbClient`. The optional feature uses Tokio timers.
+- Scripted SMB transport tests and an opt-in Samba integration suite.
+
+### Changed
+
+- Updated Serde and pin-project-lite to replace yanked versions in the lockfile.
+
 ## [0.5.0] - 2026-12-08
 
 Reads parts of a file on every provider, so large files can be read piece by piece without downloading them.
@@ -259,7 +273,8 @@ This release changes the public API; see "Changed" for the migration.
 - Nextcloud: Login Flow v2 (`begin_login` / `poll_login`, looking up the user ID for the WebDAV address) and revocation of
   the app password.
 
-[Unreleased]: https://github.com/gicek/cloudset/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/gicek/cloudset/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/gicek/cloudset/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/gicek/cloudset/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/gicek/cloudset/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/gicek/cloudset/compare/v0.3.0...v0.4.0

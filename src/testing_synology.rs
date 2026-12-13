@@ -2,10 +2,10 @@
 //! `quickconnect.cn`) with regional redirects and relay tunnels, DSM's `pingpong.cgi`, and the File Station API the
 //! crate uses, with the request and response shapes of Synology's API guides.
 //!
-//! The device is registered in [`MemorySynology::region`]. A control host of the other region answers with `sites`
-//! pointing at the device's region, as the real service does. DSM answers on the addresses in
-//! [`MemorySynology::reachable`] and, once a tunnel was requested, on the relay; any other address answers 502, which
-//! stands in for a connection that fails.
+//! The device is registered in [`MemorySynology::region`](crate::testing::synology::MemorySynology::region).
+//! A control host of the other region answers with `sites` pointing at the device's region, as the real service does.
+//! DSM answers on the addresses in [`MemorySynology::reachable`](crate::testing::synology::MemorySynology::reachable)
+//! and, once a tunnel was requested, on the relay. Any other address answers 502 to simulate a failed connection.
 
 use std::collections::{BTreeMap, HashMap};
 

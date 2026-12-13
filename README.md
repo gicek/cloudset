@@ -10,6 +10,9 @@ One file API for WebDAV, Nextcloud, Synology (with QuickConnect), Dropbox, OneDr
 sans-IO library: cloudset builds the HTTP requests and parses the responses, and you send them with the HTTP client you
 already use.
 
+Enable the optional [SMB client](docs/SMB.md) to browse servers, shares or subdirectories over SMB 2.1 and 3.x.
+It has its own session and transport API. The following overview describes the default HTTP providers.
+
 - **Bring your own transport.** No sockets, no async runtime, no TLS stack. Operations are plain state machines, so the
   same code runs with `ureq`, `reqwest`, `hyper`, a platform HTTP API over FFI, or an in-memory test server.
 - **Conditional writes.** Check `Client::supports_write_precondition` for the payload and revision. A strict write
@@ -21,24 +24,28 @@ already use.
   Synology's relay, including devices and users in mainland China (`quickconnect.cn`).
 - **Careful with untrusted input.** Credentials only go to the provider's own origin, redirects never downgrade to HTTP,
   XML and JSON are bounded, and `Debug` output never shows tokens or passwords. No `unsafe` code.
-- **Testable.** The `testing` feature ships in-memory servers for every provider, so your own tests can drive real
+- **Testable.** The `testing` feature ships in-memory servers for every HTTP provider, so your own tests can drive real
   sign-ins, conflicts and token refreshes without a network.
 
 ## Installation
 
 ```toml
 [dependencies]
-cloudset = "0.5"
+cloudset = "0.6"
 
 [dev-dependencies]
-cloudset = { version = "0.5", features = ["testing"] }
+cloudset = { version = "0.6", features = ["testing"] }
 ```
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
+| `smb` | off | SMB 2.1, 3.0, 3.0.2 and 3.1.1 with NTLMv2, signing and configurable encryption. Adds Tokio. |
 | `testing` | off | `cloudset::testing`: in-memory WebDAV (`MemoryDav`), Synology with QuickConnect (`testing::synology::MemorySynology`), and Dropbox, OneDrive and Google Drive (`testing::oauth::MemoryCloud`) servers. For tests only. |
 
-## Quick start
+For SMB, use `cloudset = { version = "0.6", features = ["smb"] }` and follow the
+[SMB guide](docs/SMB.md) or [blocking executor](examples/smb_executor.rs).
+
+## HTTP quick start
 
 ```rust
 use cloudset::{Client, ClientConfig, Connection, Endpoint, Precondition, RemotePath, Step, Transport};
@@ -140,7 +147,8 @@ backups. It deliberately leaves out:
 
 ## Testing and verification
 
-- Every operation runs against in-memory servers for every provider, once per access scope, including concurrent
+- [SMB tests](docs/SMB.md#verification) cover scripted message exchange and opt-in live server operations.
+- Every HTTP operation runs against in-memory servers for every HTTP provider, once per access scope, including concurrent
   writers, weak ETags, paging, redirects, token refresh and revocation (`tests/`). The Synology server also plays the
   QuickConnect control hosts of both regions, regional redirects, relay tunnels and expiring sessions.
 - `golden/` holds responses in the shapes Nextcloud, Apache mod_dav and NAS devices send, and from the Dropbox,

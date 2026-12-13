@@ -1,6 +1,9 @@
 //! A sans-IO cloud storage client for WebDAV, Nextcloud, Synology (with QuickConnect), Dropbox, OneDrive and Google Drive.
 //!
-//! The crate builds HTTP requests, parses responses and advances state machines. It never opens a socket, reads a file,
+//! The optional `smb` feature adds a separate SMB 2.1/3.x client with caller-provided transport,
+//! Tokio timers and system randomness for authentication. The following describes the default HTTP API.
+//!
+//! The default library builds HTTP requests, parses responses and advances state machines. It never opens a socket, reads a file,
 //! the clock or the environment, or produces random numbers: you send the requests with any HTTP stack, keep the
 //! credentials in your own secure storage, and run the browser sign-in. One protocol implementation can therefore be
 //! driven from any runtime, blocking or async, and its tests are fully deterministic.
@@ -68,6 +71,8 @@ mod operation;
 mod path;
 mod providers;
 mod range;
+#[cfg(feature = "smb")]
+pub mod smb;
 pub mod synology;
 #[cfg(feature = "testing")]
 #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
