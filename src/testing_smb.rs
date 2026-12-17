@@ -1,45 +1,29 @@
-//! Scripted SMB peer. Feed raw messages without direct TCP headers.
-//! Use for negotiation, malformed replies and connection failures. For authenticated
-//! workflows use a live server because signatures are session-specific.
+//! In-memory SMB server ([`simsmb::testing`]) for testing [`crate::smb::SmbClient`] without a network.
+//!
+//! [`MemoryServer`] authenticates with NTLMv2, signs and encrypts like a real server, serves disk shares from an
+//! in-memory file tree and enumerates them over `srvsvc`. [`MemoryTransport`] implements
+//! [`SmbTransport`](crate::smb::SmbTransport); [`Fault`] injects transport failures, error statuses and hostile
+//! responses.
+//!
+//! ```
+//! use cloudset::{RemotePath, smb::{SmbClient, SmbConnection}, testing::smb::{Credentials, MemoryServer, ShareConfig}};
+//!
+//! # async fn example() -> Result<(), cloudset::CloudError> {
+//! let server = MemoryServer::new()
+//!     .with_user(Credentials::new("alice", "secret"))
+//!     .with_share(ShareConfig::disk("public"))
+//!     .with_file("public", "docs/readme.txt", b"hello")
+//!     .into_shared();
+//! let config = SmbConnection::new("nas", "alice", "secret", "")?.with_root("public")?;
+//! let mut client = SmbClient::connect(config, MemoryServer::connect(&server)).await?;
+//! let file = client.read(RemotePath::parse("docs/readme.txt")?).await?;
+//! assert_eq!(file.map(|f| f.data).as_deref(), Some(&b"hello"[..]));
+//! assert_eq!(server.lock().unwrap().file("public", "docs/readme.txt").as_deref(), Some(&b"hello"[..]));
+//! # Ok(()) }
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(example()).unwrap();
+//! ```
+//!
+//! Memory transports complete every call immediately, so any executor (or a single poll) drives them.
 
-use crate::smb::SmbTransport;
-use std::{collections::VecDeque, io};
-
-/// An in-memory transport that serves queued replies and counts client messages.
-/// No requests or credentials are retained.
-#[derive(Default)]
-pub struct MemorySmb {
-    replies: VecDeque<io::Result<Vec<u8>>>,
-    sent: usize,
-}
-
-impl std::fmt::Debug for MemorySmb {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MemorySmb").field("sent", &self.sent).field("remaining", &self.replies.len()).finish()
-    }
-}
-
-impl MemorySmb {
-    /// Queue a raw SMB response or simulated transport failure.
-    pub fn push(&mut self, reply: io::Result<Vec<u8>>) {
-        self.replies.push_back(reply)
-    }
-
-    /// Number of messages sent by the client.
-    #[must_use]
-    pub fn sent(&self) -> usize {
-        self.sent
-    }
-}
-
-#[async_trait::async_trait]
-impl SmbTransport for &mut MemorySmb {
-    async fn send_message(&mut self, _: &[u8]) -> io::Result<()> {
-        self.sent += 1;
-        Ok(())
-    }
-
-    async fn recv_message(&mut self) -> io::Result<Vec<u8>> {
-        self.replies.pop_front().unwrap_or_else(|| Err(io::ErrorKind::UnexpectedEof.into()))
-    }
-}
+pub use simsmb::testing::*;
+pub use simsmb::{Command, Dialect, NtStatus};

@@ -1,8 +1,10 @@
 # SMB
 
-Enable the `smb` feature. Use one `cloudset::smb::SmbClient` per authenticated session.
-The optional client uses Smolder for SMB negotiation, NTLMv2, signing, encryption and RPC.
-It uses system randomness and Tokio timers. Default HTTP builds do not depend on the SMB stack.
+Enable the `smb` feature, or `smb-tokio` for the Tokio TCP transport as well. Use one
+`cloudset::smb::SmbClient` per authenticated session. The client is built on
+[simsmb](https://github.com/gicek/simsmb), a sans-IO SMB 2/3 client that handles negotiation, NTLMv2,
+signing, encryption and share enumeration. It uses system randomness and the system clock for
+authentication, and no runtime, timers or threads. Default HTTP builds do not depend on the SMB stack.
 
 ## Choose the root
 
@@ -20,25 +22,35 @@ access restrictions, including on links and reparse points.
 
 ## Async example
 
-Use a Tokio runtime with I/O and time enabled. Supply credentials from secure storage.
+With `smb-tokio`, use a Tokio runtime with I/O and time enabled. Supply credentials from secure storage.
 
 ```rust
 use cloudset::{RemotePath, smb::{SmbClient, SmbConnection, TokioTcpTransport}};
+use std::time::Duration;
+use tokio::time::timeout;
 
 async fn browse(password: String) -> Result<(), Box<dyn std::error::Error>> {
     let config = SmbConnection::new("nas.local", "alice", password, "WORKGROUP")?
         .with_port(445)
         .with_root("Media/music")?
         .require_encryption();
-    let transport = TokioTcpTransport::connect(config.endpoint()).await?;
-    let mut client = SmbClient::connect(config, transport).await?;
-    for item in client.list(RemotePath::root()).await? {
+    let transport = TokioTcpTransport::connect_with_timeout(config.endpoint(), Duration::from_secs(10)).await?;
+    let mut client = timeout(Duration::from_secs(30), SmbClient::connect(config, transport)).await??;
+    for item in timeout(Duration::from_secs(60), client.list(RemotePath::root())).await?? {
         println!("{}", item.path);
     }
     client.revoke().await?;
     Ok(())
 }
 ```
+
+## Timeouts
+
+The SMB client has no timers: a server that stops answering stalls a call until the transport fails.
+Enforce deadlines yourself, on the socket (as the blocking executor does) or around each call (as
+above). A call cancelled mid-request leaves the session unusable: every later call returns
+`InvalidConnection` until `reconnect`. `TokioTcpTransport::connect` gives up after 30 seconds; use
+`connect_with_timeout` for another limit.
 
 Pass an empty domain for accounts without one. By default the client offers SMB 2.1, 3.0, 3.0.2
 and 3.1.1, requires signing, rejects guest fallback and uses encryption when required by the
@@ -48,11 +60,12 @@ Only connect to trusted servers. Never log SMB messages or credentials.
 ## Caller-owned I/O
 
 The [blocking executor](../examples/smb_executor.rs) uses `SmbDriver` outside an async runtime.
-It polls a single workflow with a private Tokio timer context and opens no sockets itself.
+It polls a single workflow without a runtime and opens no sockets itself.
 Only await SMB calls inside the workflow. Pass `None` to start, then one complete SMB message
 for each `Send` or `Receive`. On TCP, add or remove a four-byte big-endian length with a zero
 high byte. Bound the read before allocating, enforce deadlines and discard the driver on I/O failure.
-For an existing async runtime use `SmbTransport` directly. The transport carries unframed messages.
+For another async runtime, implement `SmbTransport` (`simsmb::Transport`): `send` and `receive`
+carry one unframed message each, and `simsmb::framing` adds and strips the TCP header.
 
 ## File behavior
 
@@ -62,24 +75,37 @@ For an existing async runtime use `SmbTransport` directly. The transport carries
   time, and reads only the requested range in blocks. Same-size changes with identical timestamps
   can go undetected. No revision is exposed.
 - `write` uses exclusive creation for `Absent` and truncates for `None`. `Matches` returns
-  `UnsupportedPrecondition` before I/O. Transfers use blocks of at most 65,535 bytes. The API
+  `UnsupportedPrecondition` before I/O. Writes send at most `Limits::upload_chunk_bytes` per
+  request, and reads and writes at most what the server negotiated (up to 1 MiB). The API
   accepts a whole input vector. Failed writes can leave partial files.
 - `create_dir` accepts existing directories. `delete` accepts missing paths and removes files or
   empty directories. `rename` only moves within one share and refuses replacement.
-- The client reuses the current tree. After an interrupted operation, failed tree connection or
-  failed RPC bind, call `reconnect` with a fresh transport and reopen handles. Check the remote
-  state before retrying mutations. `revoke` disconnects and logs off. Passwords remain valid.
+- The client keeps one session and the most recently used share connected; addressing another
+  share disconnects it and connects the new one. Share enumeration uses IPC$ alongside it.
+- A transport failure, a tampered or malformed response or a cancelled call makes every later
+  call return `InvalidConnection`: call `reconnect` with a fresh transport and reopen handles.
+  A mutation whose request may have reached the server without a verified answer returns
+  `CommitUnconfirmed`. Check the remote state before retrying it. `revoke` disconnects and logs
+  off. Passwords remain valid.
 
 ## Verification
 
-Set `SMB_HOST`, `SMB_USER`, `SMB_PASSWORD` and optionally `SMB_DOMAIN`, `SMB_PORT` and `SMB_ROOT`.
-Run `cargo run --features smb --example smb_executor` to list the root. For live tests, set
-`SMB_ROOT` to a writable disposable directory including its share and set `SMB_SHARE` to the
-share name alone. Set `SMB_ENCRYPT=1` to require encryption in the file test.
+With both `testing` and `smb`, `testing::smb::MemoryServer` (from `simsmb::testing`) is a strict
+in-memory SMB server: it authenticates, signs and encrypts like a real one, serves disk shares from
+an in-memory tree, enumerates them, and injects transport failures, error statuses and tampered
+responses (`Fault`). Connect a client with `SmbClient::connect(config, MemoryServer::connect(&server))`.
+`tests/smb.rs` runs every operation against it.
+
+`scripts/samba-test.sh` starts two throw-away user-mode Samba servers on 127.0.0.1 (Homebrew
+`samba` or the Debian package) and runs the live tests and the blocking executor against every
+combination of a plain and an encryption-only server, a plain and an encrypted share, and
+`SMB_ENCRYPT`.
+
+For another server, set `SMB_HOST`, `SMB_USER`, `SMB_PASSWORD` and optionally `SMB_DOMAIN`,
+`SMB_PORT` and `SMB_ROOT`. Run `cargo run --features smb --example smb_executor` to list the root.
+For live tests, set `SMB_ROOT` to a writable disposable directory including its share and set
+`SMB_SHARE` to the share name alone. Set `SMB_ENCRYPT=1` to require encryption in the file test.
 
 ```sh
-cargo test --all-features --test smb -- --include-ignored
+cargo test --all-features --test smb -- live:: --include-ignored
 ```
-
-With both `testing` and `smb`, `testing::smb::MemorySmb` serves scripted messages and transport
-failures. Use the live tests for signed sessions and file operations.

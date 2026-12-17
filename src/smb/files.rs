@@ -1,38 +1,17 @@
 use super::*;
-use std::time::{Duration, UNIX_EPOCH};
-
-// Windows FILETIME counts 100 ns intervals since 1601-01-01.
-const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
-const TICKS_PER_SECOND: u64 = 10_000_000;
-
-const FILE_READ_ATTRIBUTES: u32 = 0x80;
-const FILE_READ_DATA: u32 = 1;
-const FILE_WRITE_DATA: u32 = 2;
-const DELETE: u32 = 0x10000;
-const MAX_BLOCK_BYTES: usize = 65_535;
+use simsmb::{CreateOptions, Disposition, FileAttributes, FileTime, Open};
 
 pub(super) fn directory(path: RemotePath) -> Entry {
     Entry { path, is_dir: true, size: None, modified_at: None, revision: None }
 }
 
-fn metadata(path: RemotePath, attrs: FileAttributes, size: u64, ticks: u64) -> Entry {
-    let is_dir = attrs.contains(FileAttributes::DIRECTORY);
-    let modified_at = ticks
-        .checked_sub(UNIX_EPOCH_FILETIME)
-        .and_then(|v| UNIX_EPOCH.checked_add(Duration::new(v / TICKS_PER_SECOND, (v % TICKS_PER_SECOND) as u32 * 100)));
-    Entry { path, is_dir, size: (!is_dir).then_some(size), modified_at, revision: None }
+fn metadata(path: RemotePath, attributes: FileAttributes, size: u64, written: FileTime) -> Entry {
+    let is_dir = attributes.is_directory();
+    Entry { path, is_dir, size: (!is_dir).then_some(size), modified_at: written.to_system_time(), revision: None }
 }
 
-fn request(path: &str, access: u32, options: CreateOptions, disposition: CreateDisposition) -> CreateRequest {
-    let mut r = CreateRequest::from_path(path);
-    r.desired_access = access | FILE_READ_ATTRIBUTES;
-    r.share_access = ShareAccess::READ | ShareAccess::WRITE | ShareAccess::DELETE;
-    r.create_options = options;
-    if options == CreateOptions::DIRECTORY_FILE {
-        r.file_attributes = FileAttributes::DIRECTORY;
-    }
-    r.create_disposition = disposition;
-    r
+fn entry(path: RemotePath, open: &Open) -> Entry {
+    metadata(path, open.info.attributes, open.info.size, open.info.written)
 }
 
 fn optional<V>(result: Result<V>) -> Result<Option<V>> {
@@ -42,39 +21,92 @@ fn optional<V>(result: Result<V>) -> Result<Option<V>> {
     }
 }
 
-async fn info<T: SmbTransport + Send>(tree: &mut Tree<T>, open: &CreateResponse, path: RemotePath) -> Result<Entry> {
-    let basic = tree.query_info(&QueryInfoRequest::for_file_info(open.file_id, FileInfoClass::BasicInformation)).await?;
-    let basic = FileBasicInformation::decode(&basic.output_buffer).map_err(CoreError::from)?;
-    Ok(metadata(path, open.file_attributes, open.end_of_file, basic.last_write_time))
+/// A failure inside an open handle, keeping simsmb's error so that an unknown mutation outcome can be told apart
+/// from one the server or the client refused.
+enum Failure {
+    Smb(simsmb::Error),
+    Cloud(CloudError),
 }
 
-impl<T: SmbTransport + Send> SmbClient<T> {
+impl From<simsmb::Error> for Failure {
+    fn from(e: simsmb::Error) -> Self {
+        Self::Smb(e)
+    }
+}
+
+impl From<CloudError> for Failure {
+    fn from(e: CloudError) -> Self {
+        Self::Cloud(e)
+    }
+}
+
+impl Failure {
+    /// A request may have reached the server without its response being verified. A poisoned client sends nothing.
+    fn uncertain(&self) -> bool {
+        matches!(self, Self::Smb(e) if !matches!(e, simsmb::Error::Status { .. } | simsmb::Error::Poisoned | simsmb::Error::InvalidArgument(_)))
+    }
+
+    fn into_cloud(self) -> CloudError {
+        match self {
+            Self::Smb(e) => e.into(),
+            Self::Cloud(e) => e,
+        }
+    }
+}
+
+/// How a path is opened. Every mutation either creates, writes or deletes.
+struct Access {
+    options: CreateOptions,
+    mutation: bool,
+}
+
+impl Access {
+    fn inspect() -> Self {
+        Self { options: CreateOptions::new().read(false), mutation: false }
+    }
+
+    fn list() -> Self {
+        Self { options: CreateOptions::new().directory(), mutation: false }
+    }
+
+    /// Readers exclude concurrent writers while the file is open.
+    fn read() -> Self {
+        Self { options: CreateOptions::new().file().share(true, false, false), mutation: false }
+    }
+
+    fn write(disposition: Disposition) -> Self {
+        Self { options: CreateOptions::new().read(false).write(true).file().disposition(disposition), mutation: true }
+    }
+
+    fn create_dir() -> Self {
+        Self { options: CreateOptions::new().read(false).directory().disposition(Disposition::OpenIf), mutation: true }
+    }
+
+    fn change() -> Self {
+        Self { options: CreateOptions::new().read(false).delete(true), mutation: true }
+    }
+}
+
+impl<T: SmbTransport> SmbClient<T> {
     // Always attempt CLOSE, including after a failed query or a partial transfer.
     async fn with_open_handle<V>(
         &mut self,
         path: &RemotePath,
-        access: u32,
-        options: CreateOptions,
-        disposition: CreateDisposition,
-        action: impl AsyncFnOnce(&mut Tree<T>, &CreateResponse) -> Result<V>,
+        access: Access,
+        action: impl AsyncFnOnce(&mut Client<T>, TreeId, &Open) -> std::result::Result<V, Failure>,
     ) -> Result<V> {
-        let mutation = access & (FILE_WRITE_DATA | DELETE) != 0 || disposition != CreateDisposition::Open;
+        let mutation = access.mutation;
+        let unconfirmed = |e: Failure| if mutation && e.uncertain() { CloudError::CommitUnconfirmed } else { e.into_cloud() };
         let (share, name) = self.config.resolve(path, mutation)?;
         let tree = self.tree(&share).await?;
-        let mut req = request(&name, access, options, disposition);
-        if access == FILE_READ_DATA && options == CreateOptions::NON_DIRECTORY_FILE {
-            req.share_access = ShareAccess::READ
-        }
-        let open = tree.create(&req).await.map_err(|e| {
-            let err = CloudError::from(e);
-            if mutation && err == CloudError::InvalidConnection { CloudError::CommitUnconfirmed } else { err }
-        })?;
-        let result = action(tree, &open).await;
-        let close = tree.close(&CloseRequest { flags: 0, file_id: open.file_id }).await;
-        if mutation && (close.is_err() || matches!(result, Err(CloudError::InvalidConnection))) {
+        let client = self.client()?;
+        let open = client.create(tree, &name, &access.options).await.map_err(|e| unconfirmed(e.into()))?;
+        let result = action(client, tree, &open).await;
+        let close = client.close(tree, open.file_id).await;
+        if mutation && (close.is_err() || result.as_ref().is_err_and(Failure::uncertain)) {
             return Err(CloudError::CommitUnconfirmed);
         }
-        let value = result?;
+        let value = result.map_err(Failure::into_cloud)?;
         close?;
         Ok(value)
     }
@@ -87,10 +119,7 @@ impl<T: SmbTransport + Send> SmbClient<T> {
         if self.config.root.is_root() && path.is_root() {
             return Ok(Some(directory(path)));
         }
-        optional(
-            self.with_open_handle(&path, 0, CreateOptions::empty(), CreateDisposition::Open, async |t, o| info(t, o, path.clone()).await)
-                .await,
-        )
+        optional(self.with_open_handle(&path, Access::inspect(), async |_, _, open| Ok(entry(path.clone(), open))).await)
     }
 
     /// Enumerate disk shares at the server root, otherwise enumerate children.
@@ -102,29 +131,18 @@ impl<T: SmbTransport + Send> SmbClient<T> {
             return self.shares().await;
         }
         let max = self.config.limits.max_entries;
-        self.with_open_handle(&path, FILE_READ_DATA, CreateOptions::DIRECTORY_FILE, CreateDisposition::Open, async |tree, open| {
-            let mut query = QueryDirectoryRequest::for_pattern(open.file_id, "*", 65536);
-            let mut entries = Vec::new();
-            for _ in 0..tree.resource_limits().max_directory_pages {
-                let page = tree.query_directory(&query).await?.directory_entries().map_err(CoreError::from)?;
-                if page.is_empty() {
-                    return Ok(entries);
-                }
-                for item in page {
-                    if matches!(item.file_name.as_str(), "." | "..") {
-                        continue;
-                    }
-                    if entries.len() >= max {
-                        return Err(CloudError::TooLarge);
-                    }
-                    let child = path.join(&item.file_name)?;
-                    validate(&child)?;
-                    entries.push(metadata(child, item.file_attributes, item.end_of_file, item.last_write_time));
-                }
-                query.flags = QueryDirectoryFlags::empty();
-                // Keep the pattern on continuation pages. Samba requires a variable buffer.
+        self.with_open_handle(&path, Access::list(), async |client, tree, open| {
+            let items = client.query_directory(tree, open.file_id, "*").await?;
+            if items.len() > max {
+                return Err(CloudError::TooLarge.into());
             }
-            Err(CloudError::TooLarge)
+            let mut entries = Vec::with_capacity(items.len());
+            for item in items {
+                let child = path.join(&item.name)?;
+                validate(&child)?;
+                entries.push(metadata(child, item.attributes, item.size, item.written));
+            }
+            Ok(entries)
         })
         .await
     }
@@ -146,28 +164,23 @@ impl<T: SmbTransport + Send> SmbClient<T> {
 
     async fn fetch(&mut self, path: &RemotePath, span: Option<(&Entry, u64, usize)>) -> Result<File> {
         let max = self.config.limits.max_body_bytes;
-        self.with_open_handle(path, FILE_READ_DATA, CreateOptions::NON_DIRECTORY_FILE, CreateDisposition::Open, async |tree, open| {
-            let entry = info(tree, open, path.clone()).await?;
+        self.with_open_handle(path, Access::read(), async |client, tree, open| {
+            let entry = entry(path.clone(), open);
+            let size = open.info.size;
             let (offset, len) = if let Some((old, offset, len)) = span {
                 if old != &entry {
-                    return Err(CloudError::StaleHandle);
+                    return Err(CloudError::StaleHandle.into());
                 }
-                (offset, open.end_of_file.saturating_sub(offset).min(len as u64))
+                (offset, size.saturating_sub(offset).min(len as u64))
             } else {
-                (0, open.end_of_file)
+                (0, size)
             };
             if len > max as u64 {
-                return Err(CloudError::TooLarge);
+                return Err(CloudError::TooLarge.into());
             }
-            let mut data = Vec::new();
-            data.try_reserve_exact(len as usize).map_err(|_| CloudError::TooLarge)?;
-            while data.len() < len as usize {
-                let count = MAX_BLOCK_BYTES.min(len as usize - data.len());
-                let r = tree.read(&ReadRequest::for_file(open.file_id, offset + data.len() as u64, count as u32)).await?;
-                if r.data.is_empty() || r.data.len() > count {
-                    return Err(CloudError::InvalidResponse("invalid SMB read length"));
-                }
-                data.extend_from_slice(&r.data);
+            let data = client.read_range(tree, open.file_id, offset, len as usize).await?;
+            if data.len() as u64 != len {
+                return Err(CloudError::InvalidResponse("SMB file shorter than its reported size").into());
             }
             Ok(File { entry, data })
         })
@@ -217,23 +230,24 @@ impl<T: SmbTransport + Send> SmbClient<T> {
     /// # Errors
     /// Returns an error on conflict, unsupported preconditions or transfer failure.
     pub async fn write(&mut self, path: RemotePath, data: Vec<u8>, condition: Precondition) -> Result<Entry> {
-        let mode = match condition {
+        let disposition = match condition {
             Precondition::Matches(_) => return Err(CloudError::UnsupportedPrecondition),
-            Precondition::Absent => CreateDisposition::Create,
-            Precondition::None => CreateDisposition::OverwriteIf,
+            Precondition::Absent => Disposition::Create,
+            Precondition::None => Disposition::OverwriteIf,
         };
-        let chunk = self.config.limits.upload_chunk_bytes.clamp(1, MAX_BLOCK_BYTES);
-        self.with_open_handle(&path, FILE_WRITE_DATA, CreateOptions::NON_DIRECTORY_FILE, mode, async |tree, open| {
+        let chunk = self.config.limits.upload_chunk_bytes.max(1);
+        self.with_open_handle(&path, Access::write(disposition), async |client, tree, open| {
             let mut pos = 0;
             while pos < data.len() {
                 let end = pos.saturating_add(chunk).min(data.len());
-                let written = tree.write(&WriteRequest::for_file(open.file_id, pos as u64, data[pos..end].to_vec())).await?.count as usize;
-                if written == 0 || written > end - pos {
-                    return Err(CloudError::CommitUnconfirmed);
+                // simsmb bounds each request by the negotiated maximum and the credits held.
+                let written = client.write(tree, open.file_id, pos as u64, &data[pos..end]).await? as usize;
+                if written == 0 {
+                    return Err(CloudError::CommitUnconfirmed.into());
                 }
                 pos += written;
             }
-            tree.flush(&FlushRequest::for_file(open.file_id)).await?;
+            client.flush(tree, open.file_id).await?;
             Ok(())
         })
         .await?;
@@ -245,15 +259,7 @@ impl<T: SmbTransport + Send> SmbClient<T> {
     /// # Errors
     /// Returns an error if the parent is missing, the name is a file or access is denied.
     pub async fn create_dir(&mut self, path: RemotePath) -> Result<()> {
-        self.with_open_handle(&path, 0, CreateOptions::DIRECTORY_FILE, CreateDisposition::OpenIf, async |_, _| Ok(())).await
-    }
-
-    async fn change(&mut self, path: &RemotePath, class: FileInfoClass, data: Vec<u8>) -> Result<()> {
-        self.with_open_handle(path, DELETE, CreateOptions::empty(), CreateDisposition::Open, async move |tree, open| {
-            tree.set_info(&SetInfoRequest::for_file_info(open.file_id, class, data)).await?;
-            Ok(())
-        })
-        .await
+        self.with_open_handle(&path, Access::create_dir(), async |_, _, _| Ok(())).await
     }
 
     /// Remove a file or empty directory.
@@ -261,8 +267,10 @@ impl<T: SmbTransport + Send> SmbClient<T> {
     /// # Errors
     /// Returns an error for protected roots, nonempty directories or server failures.
     pub async fn delete(&mut self, path: RemotePath) -> Result<()> {
-        optional(self.change(&path, FileInfoClass::DispositionInformation, DispositionInformation { delete_pending: true }.encode()).await)
-            .map(|_| ())
+        optional(
+            self.with_open_handle(&path, Access::change(), async |client, tree, open| Ok(client.delete(tree, open.file_id).await?)).await,
+        )
+        .map(|_| ())
     }
 
     /// Move within a share without replacing the destination.
@@ -274,7 +282,10 @@ impl<T: SmbTransport + Send> SmbClient<T> {
         if self.config.resolve(&from, true)?.0 != share {
             return Err(CloudError::InvalidPath);
         }
-        self.change(&from, FileInfoClass::RenameInformation, RenameInformation::from_path(&dest, false).encode()).await?;
+        self.with_open_handle(&from, Access::change(), async |client, tree, open| {
+            Ok(client.rename(tree, open.file_id, &dest, false).await?)
+        })
+        .await?;
         self.stat(to).await.ok().flatten().ok_or(CloudError::CommitUnconfirmed)
     }
 }

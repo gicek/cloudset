@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .with_port(env::var("SMB_PORT").unwrap_or_else(|_| "445".into()).parse()?)
     .with_root(&env::var("SMB_ROOT").unwrap_or_default())?;
+    // The client has no timers: the socket deadlines bound every exchange.
     let mut socket = TcpStream::connect(config.endpoint())?;
     socket.set_read_timeout(Some(Duration::from_secs(30)))?;
     socket.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -28,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", item.path);
         }
         client.revoke().await
-    })?;
+    });
     let mut response = None;
     loop {
         match driver.advance(response.take())? {

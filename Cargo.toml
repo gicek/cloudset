@@ -18,14 +18,16 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 # In-memory WebDAV, Synology, Dropbox, OneDrive and Google Drive servers for tests (`cloudset::testing`).
-testing = []
-smb = ["dep:smolder-smb-core", "dep:smolder-proto", "dep:async-trait", "dep:tokio"]
+# With `smb`, also the in-memory SMB server (`cloudset::testing::smb`).
+testing = ["simsmb?/testing"]
+# Sans-IO SMB 2.1/3.x client (`cloudset::smb`) on simsmb. Uses system randomness and the system clock.
+smb = ["dep:simsmb"]
+# `cloudset::smb::TokioTcpTransport`, a Direct TCP transport on Tokio.
+smb-tokio = ["smb", "dep:tokio"]
 
 [dependencies]
-smolder-smb-core = { version = "=0.4.0", optional = true }
-smolder-proto = { version = "=0.4.0", optional = true }
-async-trait = { version = "0.1.92", optional = true }
-tokio = { version = "1.54.1", optional = true, features = ["rt", "time"] }
+simsmb = { path = "../Simsmb", version = "0.1.0", optional = true }
+tokio = { version = "1.54.1", optional = true, features = ["io-util", "net", "time"] }
 base64 = "0.23.1"
 httpdate = "1.0.3"
 md-5 = "0.11.0"

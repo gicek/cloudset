@@ -39,11 +39,12 @@ cloudset = { version = "0.6", features = ["testing"] }
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
-| `smb` | off | SMB 2.1, 3.0, 3.0.2 and 3.1.1 with NTLMv2, signing and configurable encryption. Adds Tokio. |
-| `testing` | off | `cloudset::testing`: in-memory WebDAV (`MemoryDav`), Synology with QuickConnect (`testing::synology::MemorySynology`), and Dropbox, OneDrive and Google Drive (`testing::oauth::MemoryCloud`) servers. For tests only. |
+| `smb` | off | SMB 2.1, 3.0, 3.0.2 and 3.1.1 with NTLMv2, signing and configurable encryption, on [simsmb](https://github.com/gicek/simsmb). Sans-IO: no runtime or timers. |
+| `smb-tokio` | off | `smb` plus `smb::TokioTcpTransport`, a Direct TCP transport on Tokio. |
+| `testing` | off | `cloudset::testing`: in-memory WebDAV (`MemoryDav`), Synology with QuickConnect (`testing::synology::MemorySynology`), and Dropbox, OneDrive and Google Drive (`testing::oauth::MemoryCloud`) servers. With `smb`, also an in-memory SMB server (`testing::smb::MemoryServer`). For tests only. |
 
-For SMB, use `cloudset = { version = "0.6", features = ["smb"] }` and follow the
-[SMB guide](docs/SMB.md) or [blocking executor](examples/smb_executor.rs).
+For SMB, use `cloudset = { version = "0.6", features = ["smb-tokio"] }` (or `smb` with your own transport) and
+follow the [SMB guide](docs/SMB.md) or [blocking executor](examples/smb_executor.rs).
 
 ## HTTP quick start
 
@@ -147,7 +148,8 @@ backups. It deliberately leaves out:
 
 ## Testing and verification
 
-- [SMB tests](docs/SMB.md#verification) cover scripted message exchange and opt-in live server operations.
+- [SMB tests](docs/SMB.md#verification) run every operation against an in-memory SMB server, including signing,
+  encryption and injected faults, and against throw-away Samba servers with `scripts/samba-test.sh`.
 - Every HTTP operation runs against in-memory servers for every HTTP provider, once per access scope, including concurrent
   writers, weak ETags, paging, redirects, token refresh and revocation (`tests/`). The Synology server also plays the
   QuickConnect control hosts of both regions, regional redirects, relay tunnels and expiring sessions.

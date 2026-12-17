@@ -4,6 +4,48 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+The SMB client now runs on [simsmb](https://github.com/gicek/simsmb), a sans-IO SMB 2/3 client, instead of
+Smolder. Builds with `smb` get a single RustCrypto generation (digest 0.11) and no Tokio.
+
+### Changed (breaking)
+
+- The `smb` feature no longer depends on Tokio. `smb::TokioTcpTransport` moved to the new `smb-tokio` feature.
+- `smb::SmbTransport` is now `simsmb::Transport` (re-exported): `send(Vec<u8>)` and `receive()` return `Send`
+  futures, replacing the `async_trait` methods `send_message(&[u8])` and `recv_message()`. `SmbClient<T>` requires
+  `T: SmbTransport`, which implies `Send`.
+- `smb::TokioTcpTransport` is now cloudset's own type with `connect`, `connect_with_timeout` and the new
+  `new(TcpStream)`. NetBIOS session service (`connect_netbios`, `connect_netbios_with_timeout`) and
+  `with_max_message_size` are gone; messages are limited to 2 MiB.
+- `smb::MessageTransport` is now `simsmb::DriverTransport` (re-exported).
+- `SmbDriver::new` returns the driver instead of `io::Result`, since it no longer starts a timer runtime.
+  `SmbDriver<F>` requires `F: Future`.
+- `From<smolder_core::error::CoreError> for CloudError` is replaced by `From<simsmb::Error> for CloudError`.
+- `testing::smb::MemorySmb` (scripted messages) is replaced by a re-export of `simsmb::testing`: `MemoryServer`,
+  a strict in-memory SMB server with signing, encryption, share enumeration and fault injection, its
+  `MemoryTransport`, `ShareConfig`, `Fault` and related types, plus `Command`, `Dialect` and `NtStatus`.
+
+### Changed
+
+- The SMB client has no timers. Enforce deadlines on the transport or around each call; `docs/SMB.md` shows how.
+- SMB reads and writes use requests as large as the server negotiated (up to 1 MiB) instead of 65,535 bytes; write
+  requests are also bounded by `Limits::upload_chunk_bytes`. Metadata comes from the CREATE response, saving a
+  request per `stat`, `read` and `read_range`.
+- A mutation whose response fails signature or protocol checks returns `CommitUnconfirmed` instead of
+  `InvalidResponse`. A call on a session left unusable by an earlier failure returns `InvalidConnection`, also for
+  mutations, because nothing is sent.
+- Share enumeration keeps the current share connected.
+- Modification times before 1970 are reported instead of omitted.
+
+### Added
+
+- `smb-tokio` feature and `TokioTcpTransport::new`.
+- SMB tests of every operation against the in-memory server, and `scripts/samba-test.sh`, which runs the live tests
+  against throw-away Samba servers with and without encryption.
+
+### Removed
+
+- Dependencies on `smolder-smb-core`, `smolder-proto` and `async-trait`.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

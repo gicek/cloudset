@@ -5,7 +5,8 @@ Issues and pull requests are welcome. For a larger change, open an issue first s
 ## Principles
 
 - The default HTTP API stays sans-IO: no sockets, files, environment variables, clock or randomness. Time and random bytes come
-  from the caller. Keep SMB timer and randomness dependencies behind the optional `smb` feature.
+  from the caller. Keep the SMB stack and its randomness behind the optional `smb` feature, and Tokio behind
+  `smb-tokio`.
 - No `unsafe` code and no FFI.
 - Untrusted input (XML, JSON, headers, URLs) is bounded and validated before use. Credentials never appear in `Debug`
   output or error messages.
@@ -42,7 +43,8 @@ Add a line under `## [Unreleased]` in `CHANGELOG.md` for any change callers can 
 
 ## Live provider checks
 
-For SMB, follow the [Samba test instructions](docs/SMB.md#verification). The following covers HTTP providers.
+For SMB, run `scripts/samba-test.sh` (needs Samba installed) or follow the
+[Samba test instructions](docs/SMB.md#verification). The following covers HTTP providers.
 
 Run the opt-in test once for each target service and account type before shipping provider changes.
 Use a disposable account with system-trusted HTTPS and inject its serialized test connection from a credential

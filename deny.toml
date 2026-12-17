@@ -14,8 +14,6 @@ exceptions = [{ name = "subtle", allow = ["BSD-3-Clause"] }]
 
 [bans]
 multiple-versions = "deny"
-# Smolder 0.4 uses RustCrypto 0.10 alongside the HTTP providers’ 0.11.
-skip = ["block-buffer@0.10.4", "cpufeatures@0.2.17", "crypto-common@0.1.7", "digest@0.10.7", "md-5@0.10.6", "sha2@0.10.9"]
 wildcards = "deny"
 
 [sources]
