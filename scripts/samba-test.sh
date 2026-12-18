@@ -105,7 +105,15 @@ for port in 4450 4451; do
     for encrypt in "" 1; do
       echo "== port $port, share $share${encrypt:+, SMB_ENCRYPT=1}" >&2
       if [[ -n $encrypt ]]; then export SMB_ENCRYPT=1; else unset SMB_ENCRYPT; fi
-      SMB_PORT=$port SMB_ROOT=$share/live SMB_SHARE=$share \
+      # Symbolic links for the recursive delete: one to a directory and one to a file outside the deleted tree.
+      live=$work/$([[ $port == 4450 ]] && echo A || echo B)/$share/live
+      rm -rf "$live/links" "$live/outside"
+      mkdir -p "$live/links/sub" "$live/outside"
+      echo keep >"$live/outside/keep.txt"
+      echo f >"$live/links/sub/f.txt"
+      ln -s ../outside "$live/links/linkdir"
+      ln -s ../outside/keep.txt "$live/links/linkfile"
+      SMB_LINKS=1 SMB_PORT=$port SMB_ROOT=$share/live SMB_SHARE=$share \
         cargo test --all-features --quiet --test smb "$@" -- live:: --include-ignored --test-threads=1
     done
   done

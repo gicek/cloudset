@@ -9,6 +9,11 @@ Smolder. Builds with `smb` get a single RustCrypto generation (digest 0.11) and 
 
 ### Changed (breaking)
 
+- SMB `delete` removes a directory with everything in it, like the other providers, instead of failing with
+  `Provider { code: 0xC0000101 }` (`DIRECTORY_NOT_EMPTY`) when it is not empty. Symbolic links and junctions are
+  removed themselves and never followed. Callers that relied on the error to protect non-empty directories must check
+  first.
+
 - The `smb` feature no longer depends on Tokio. `smb::TokioTcpTransport` moved to the new `smb-tokio` feature.
 - `smb::SmbTransport` is now `simsmb::Transport` (re-exported): `send(Vec<u8>)` and `receive()` return `Send`
   futures, replacing the `async_trait` methods `send_message(&[u8])` and `recv_message()`. `SmbClient<T>` requires
@@ -33,12 +38,21 @@ Smolder. Builds with `smb` get a single RustCrypto generation (digest 0.11) and 
 - A mutation whose response fails signature or protocol checks returns `CommitUnconfirmed` instead of
   `InvalidResponse`. A call on a session left unusable by an earlier failure returns `InvalidConnection`, also for
   mutations, because nothing is sent.
+- SMB `write` is atomic: it uploads to a temporary file next to the target and renames it over the target
+  (replacing for `Precondition::None`, exclusively for `Absent`). An interrupted write no longer truncates or
+  half-writes an existing file; failures before the rename return ordinary errors instead of `CommitUnconfirmed`.
+  A write that is refused before or at the rename deletes its temporary file. Writing over a directory still returns
+  `Forbidden`.
+- `delete` and `rename` report `CommitUnconfirmed` only when the request that changes the item may have reached the
+  server. A lost or rejected answer while the item is being opened is an ordinary failure: nothing was changed.
 - Share enumeration keeps the current share connected.
 - Modification times before 1970 are reported instead of omitted.
 
 ### Added
 
 - `smb-tokio` feature and `TokioTcpTransport::new`.
+- `SmbClient::check` (an SMB ECHO, to find out whether an idle session still works), `SmbClient::is_usable`, and
+  `smb::is_temporary`, which recognizes temporary files that interrupted writes left behind.
 - SMB tests of every operation against the in-memory server, and `scripts/samba-test.sh`, which runs the live tests
   against throw-away Samba servers with and without encryption.
 

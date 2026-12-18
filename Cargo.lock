@@ -1057,6 +1057,8 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "simsmb"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f240b7af4d26411196e6ff242e519302a9c4b9cb8a0b9ed6f57d57bb3c9632dd"
 dependencies = [
  "aes",
  "aes-gcm",

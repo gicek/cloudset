@@ -54,36 +54,96 @@ impl Failure {
     }
 }
 
+/// What [`SmbClient::delete`] found when it removed one item.
+enum Removed {
+    /// Removed, or already missing.
+    Gone,
+    /// A directory (not a link) that still has entries.
+    NotEmpty,
+}
+
+/// Where an atomic write failed: before the rename (`path` is unchanged) or in it.
+enum Stage {
+    Upload(Failure),
+    Rename(Failure),
+}
+
+const TEMPORARY_PREFIX: &str = ".cloudset-";
+const TEMPORARY_SUFFIX: &str = ".tmp";
+
+/// A fresh name for [`SmbClient::write`]'s temporary file: 128 random bits, so no other writer picks it.
+fn temporary_name() -> Result<String> {
+    use simsmb::Environment;
+    let mut random = [0u8; 16];
+    SystemEnvironment.fill_random(&mut random)?;
+    Ok(format!("{TEMPORARY_PREFIX}{}{TEMPORARY_SUFFIX}", random.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
+/// Whether `name` is the name of a temporary file that [`SmbClient::write`] creates next to its target. Such a file
+/// is left behind only when a write was interrupted and could not clean up; it can be deleted once no write that
+/// may have created it is still running.
+#[must_use]
+pub fn is_temporary(name: &str) -> bool {
+    name.strip_prefix(TEMPORARY_PREFIX)
+        .and_then(|rest| rest.strip_suffix(TEMPORARY_SUFFIX))
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Write `data` through the open temporary file, flush it, then rename it to `target`.
+async fn upload_and_rename<T: SmbTransport>(
+    client: &mut Client<T>,
+    tree: TreeId,
+    file: simsmb::FileId,
+    data: &[u8],
+    chunk: usize,
+    target: &str,
+    replace: bool,
+) -> std::result::Result<(), Stage> {
+    let mut pos = 0;
+    while pos < data.len() {
+        let end = pos.saturating_add(chunk).min(data.len());
+        // simsmb bounds each request by the negotiated maximum and the credits held.
+        let written = client.write(tree, file, pos as u64, &data[pos..end]).await.map_err(|e| Stage::Upload(e.into()))? as usize;
+        if written == 0 {
+            return Err(Stage::Upload(CloudError::InvalidResponse("SMB server accepted no data").into()));
+        }
+        pos += written;
+    }
+    client.flush(tree, file).await.map_err(|e| Stage::Upload(e.into()))?;
+    client.rename(tree, file, target, replace).await.map_err(|e| Stage::Rename(e.into()))
+}
+
 /// How a path is opened. Every mutation either creates, writes or deletes.
 struct Access {
     options: CreateOptions,
+    /// What runs on the handle (or its CLOSE) may change the server.
     mutation: bool,
+    /// The CREATE itself may change the server. Opening an existing item to delete or rename it does not, so a lost
+    /// answer to that CREATE leaves the outcome known: nothing happened.
+    creates: bool,
 }
 
 impl Access {
     fn inspect() -> Self {
-        Self { options: CreateOptions::new().read(false), mutation: false }
+        Self { options: CreateOptions::new().read(false), mutation: false, creates: false }
     }
 
     fn list() -> Self {
-        Self { options: CreateOptions::new().directory(), mutation: false }
+        Self { options: CreateOptions::new().directory(), mutation: false, creates: false }
     }
 
     /// Readers exclude concurrent writers while the file is open.
     fn read() -> Self {
-        Self { options: CreateOptions::new().file().share(true, false, false), mutation: false }
-    }
-
-    fn write(disposition: Disposition) -> Self {
-        Self { options: CreateOptions::new().read(false).write(true).file().disposition(disposition), mutation: true }
+        Self { options: CreateOptions::new().file().share(true, false, false), mutation: false, creates: false }
     }
 
     fn create_dir() -> Self {
-        Self { options: CreateOptions::new().read(false).directory().disposition(Disposition::OpenIf), mutation: true }
+        Self { options: CreateOptions::new().read(false).directory().disposition(Disposition::OpenIf), mutation: true, creates: true }
     }
 
+    /// Opens a symbolic link or junction as itself, so that deleting or renaming it never touches its target.
     fn change() -> Self {
-        Self { options: CreateOptions::new().read(false).delete(true), mutation: true }
+        Self { options: CreateOptions::new().read(false).delete(true).open_reparse_point(), mutation: true, creates: false }
     }
 }
 
@@ -100,7 +160,11 @@ impl<T: SmbTransport> SmbClient<T> {
         let (share, name) = self.config.resolve(path, mutation)?;
         let tree = self.tree(&share).await?;
         let client = self.client()?;
-        let open = client.create(tree, &name, &access.options).await.map_err(|e| unconfirmed(e.into()))?;
+        let creates = access.creates;
+        let open = client
+            .create(tree, &name, &access.options)
+            .await
+            .map_err(|e| if creates { unconfirmed(e.into()) } else { CloudError::from(e) })?;
         let result = action(client, tree, &open).await;
         let close = client.close(tree, open.file_id).await;
         if mutation && (close.is_err() || result.as_ref().is_err_and(Failure::uncertain)) {
@@ -225,32 +289,49 @@ impl<T: SmbTransport> SmbClient<T> {
         !matches!(p, Precondition::Matches(_))
     }
 
-    /// Write in bounded chunks. A failed transfer can leave an incomplete file.
+    /// Write atomically: the data goes to a new hidden file next to `path` (`.cloudset-<random>.tmp`), which is then
+    /// renamed over `path` (replacing it for [`Precondition::None`], refusing to for [`Precondition::Absent`]). Until
+    /// the rename, `path` keeps its previous content, so an interrupted write never leaves it truncated or partial.
+    /// A temporary file the client could not remove (for example after a lost connection) stays behind; its name
+    /// matches [`is_temporary`]. Replacing creates a new file, so the old file's attributes, security descriptor and
+    /// alternate data streams are not kept.
     ///
     /// # Errors
-    /// Returns an error on conflict, unsupported preconditions or transfer failure.
+    /// Returns an error on conflict, unsupported preconditions or transfer failure. `CommitUnconfirmed` only when
+    /// the rename itself, or the confirmation after it, could not be verified.
     pub async fn write(&mut self, path: RemotePath, data: Vec<u8>, condition: Precondition) -> Result<Entry> {
-        let disposition = match condition {
+        let replace = match condition {
             Precondition::Matches(_) => return Err(CloudError::UnsupportedPrecondition),
-            Precondition::Absent => Disposition::Create,
-            Precondition::None => Disposition::OverwriteIf,
+            Precondition::Absent => false,
+            Precondition::None => true,
         };
+        let (share, target) = self.config.resolve(&path, true)?;
+        let temporary = path.parent().ok_or(CloudError::InvalidPath)?.join(&temporary_name()?)?;
+        let (_, temporary) = self.config.resolve(&temporary, true)?;
         let chunk = self.config.limits.upload_chunk_bytes.max(1);
-        self.with_open_handle(&path, Access::write(disposition), async |client, tree, open| {
-            let mut pos = 0;
-            while pos < data.len() {
-                let end = pos.saturating_add(chunk).min(data.len());
-                // simsmb bounds each request by the negotiated maximum and the credits held.
-                let written = client.write(tree, open.file_id, pos as u64, &data[pos..end]).await? as usize;
-                if written == 0 {
-                    return Err(CloudError::CommitUnconfirmed.into());
-                }
-                pos += written;
+        let tree = self.tree(&share).await?;
+        let client = self.client()?;
+        let options = CreateOptions::new().read(false).write(true).delete(true).share(false, false, false).file();
+        // A new name: nothing else can have it open, and nothing at `path` changes before the rename.
+        let open = client.create(tree, &temporary, &options.disposition(Disposition::Create)).await?;
+        let result = upload_and_rename(client, tree, open.file_id, &data, chunk, &target, replace).await;
+        // Unless the rename may have happened, the handle still names the temporary file: delete it (best effort;
+        // a broken connection sends nothing). After an unverified rename it may name `path`, so it is left alone.
+        if matches!(&result, Err(Stage::Upload(_))) || matches!(&result, Err(Stage::Rename(e)) if !e.uncertain()) {
+            let _ = client.delete(tree, open.file_id).await;
+        }
+        // After a confirmed rename, a failed CLOSE only leaks the handle until logoff.
+        let _ = client.close(tree, open.file_id).await;
+        match result {
+            Ok(()) => {}
+            Err(Stage::Rename(e)) if e.uncertain() => return Err(CloudError::CommitUnconfirmed),
+            // Replacing refuses only a name it cannot replace: a directory (Samba reports a collision, Windows
+            // denies access). Before atomic writes, CREATE reported `FILE_IS_A_DIRECTORY` here.
+            Err(Stage::Rename(Failure::Smb(simsmb::Error::Status { status: NtStatus::OBJECT_NAME_COLLISION, .. }))) if replace => {
+                return Err(CloudError::Forbidden);
             }
-            client.flush(tree, open.file_id).await?;
-            Ok(())
-        })
-        .await?;
+            Err(Stage::Upload(e) | Stage::Rename(e)) => return Err(e.into_cloud()),
+        }
         self.stat(path).await.ok().flatten().filter(|e| e.size == Some(data.len() as u64)).ok_or(CloudError::CommitUnconfirmed)
     }
 
@@ -262,15 +343,60 @@ impl<T: SmbTransport> SmbClient<T> {
         self.with_open_handle(&path, Access::create_dir(), async |_, _, _| Ok(())).await
     }
 
-    /// Remove a file or empty directory.
+    /// Remove a file, or a directory with everything in it, like the other providers. A missing path counts as
+    /// removed.
+    ///
+    /// A directory is emptied depth first, one item at a time, then removed; this is not atomic, so a failure can leave
+    /// part of it behind, and deleting again finishes the job. Every item is opened as itself
+    /// (`FILE_OPEN_REPARSE_POINT`), so a symbolic link or junction is removed, never followed: what it points to is
+    /// left alone, even where the server lists the link as an ordinary directory, as Samba does. Samba 4.25 confirms
+    /// deleting such a link without removing it; the directory holding it then fails with `DIRECTORY_NOT_EMPTY`.
     ///
     /// # Errors
-    /// Returns an error for protected roots, nonempty directories or server failures.
+    /// Returns an error for protected roots, read-only items, directories with more entries than
+    /// [`Limits::max_entries`], names that are invalid here, items appearing while a directory is emptied, or server
+    /// failures.
     pub async fn delete(&mut self, path: RemotePath) -> Result<()> {
-        optional(
-            self.with_open_handle(&path, Access::change(), async |client, tree, open| Ok(client.delete(tree, open.file_id).await?)).await,
-        )
-        .map(|_| ())
+        // Depth first without recursion: a directory comes back on the stack, marked, after its children.
+        let mut pending = vec![(path, false)];
+        while let Some((item, emptied)) = pending.pop() {
+            match self.remove(&item).await? {
+                Removed::Gone => {}
+                Removed::NotEmpty if !emptied => {
+                    let children = self.list(item.clone()).await;
+                    pending.push((item, true));
+                    match children {
+                        Ok(children) => pending.extend(children.into_iter().map(|child| (child.path, false))),
+                        // Removed meanwhile: the next attempt finds it gone.
+                        Err(CloudError::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                // Something was added while the directory was being emptied.
+                Removed::NotEmpty => return Err(CloudError::Provider { code: NtStatus::DIRECTORY_NOT_EMPTY.0.into() }),
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove one item: a file, a link or an empty directory.
+    async fn remove(&mut self, path: &RemotePath) -> Result<Removed> {
+        let result = self
+            .with_open_handle(path, Access::change(), async |client, tree, open| {
+                let attributes = open.info.attributes;
+                match client.delete(tree, open.file_id).await {
+                    Ok(()) => Ok(Removed::Gone),
+                    // Only a real directory is emptied; a link is never entered.
+                    Err(simsmb::Error::Status { status: NtStatus::DIRECTORY_NOT_EMPTY, .. })
+                        if attributes.is_directory() && !attributes.is_reparse_point() =>
+                    {
+                        Ok(Removed::NotEmpty)
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            })
+            .await;
+        Ok(optional(result)?.unwrap_or(Removed::Gone))
     }
 
     /// Move within a share without replacing the destination.
@@ -287,5 +413,34 @@ impl<T: SmbTransport> SmbClient<T> {
         })
         .await?;
         self.stat(to).await.ok().flatten().ok_or(CloudError::CommitUnconfirmed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporary_names() -> Result<()> {
+        let (a, b) = (temporary_name()?, temporary_name()?);
+        assert!(is_temporary(&a) && is_temporary(&b) && a != b);
+        assert_eq!(a.len(), ".cloudset-.tmp".len() + 32);
+        RemotePath::root().join(&a)?;
+        validate(&RemotePath::root().join(&a)?)?;
+        for other in [
+            ".cloudset-.tmp",
+            ".cloudset-0123456789abcdef0123456789abcde.tmp",
+            ".cloudset-0123456789abcdef0123456789abcdef0.tmp",
+            ".cloudset-0123456789ABCDEF0123456789abcdef.tmp",
+            ".cloudset-0123456789abcdef0123456789abcdeg.tmp",
+            "cloudset-0123456789abcdef0123456789abcdef.tmp",
+            ".cloudset-0123456789abcdef0123456789abcdef.tmp.c9r",
+            ".crymodrive-0123456789abcdef0123456789abcdef.tmp",
+            "file.tmp",
+        ] {
+            assert!(!is_temporary(other), "{other}");
+        }
+        assert!(is_temporary(".cloudset-0123456789abcdef0123456789abcdef.tmp"));
+        Ok(())
     }
 }

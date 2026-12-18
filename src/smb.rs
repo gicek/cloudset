@@ -1,8 +1,9 @@
 //! SMB 2.1 and 3.x over a caller-provided message transport, built on [simsmb](https://docs.rs/simsmb).
 //!
 //! The client opens no sockets and starts no timers: enforce deadlines in the transport or around each call.
-//! Keep one client per authenticated session. After a transport failure, reconnect with a fresh transport and
-//! reopen file handles. Never automatically replay a mutation whose outcome is unknown.
+//! Keep one client per authenticated session. Before reusing an idle session, [`SmbClient::check`] it. After a
+//! transport failure, reconnect with a fresh transport and reopen file handles. Never automatically replay a mutation
+//! whose outcome is unknown. Writes are atomic: see [`SmbClient::write`].
 use crate::{CloudError, Entry, File, FileHandle, FileRange, Limits, Precondition, RemotePath, entry::Locator};
 use simsmb::{ClientConfig, Credentials, Dialect, EncryptionPolicy, NtStatus, SystemEnvironment, TreeId};
 use std::sync::Arc;
@@ -12,6 +13,7 @@ mod files;
 #[cfg(feature = "smb-tokio")]
 mod tcp;
 pub use driver::{MessageTransport, SmbDriver, SmbStep};
+pub use files::is_temporary;
 /// A message transport: one complete, unframed SMB message per `send` or `receive`.
 ///
 /// This is [`simsmb::Transport`]. Over TCP port 445, add and strip the four-byte Direct TCP header, for example with
@@ -174,6 +176,23 @@ impl<T: SmbTransport> SmbClient<T> {
         self.tree = None;
         *self = Self::connect(self.config.clone(), transport).await?;
         Ok(())
+    }
+
+    /// Whether this session can still send requests. `false` after a transport failure, a response that failed
+    /// verification, a cancelled request or a failed [`Self::reconnect`]: reconnect with a fresh transport.
+    #[must_use]
+    pub fn is_usable(&self) -> bool {
+        self.client.as_ref().is_some_and(Client::is_usable)
+    }
+
+    /// Send an SMB ECHO and wait for its answer, to find out whether a session that has been idle still works.
+    /// Servers drop idle connections (Windows after 15 minutes without open files), and so do NAT routers and
+    /// network changes; checking first keeps a dropped connection from failing the next real request.
+    ///
+    /// # Errors
+    /// `InvalidConnection` when the connection no longer works.
+    pub async fn check(&mut self) -> Result<()> {
+        Ok(self.client()?.echo().await?)
     }
 
     fn client(&mut self) -> Result<&mut Client<T>> {

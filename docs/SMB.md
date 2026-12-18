@@ -74,12 +74,27 @@ carry one unframed message each, and `simsmb::framing` adds and strips the TCP h
 - `open` returns a session-bound locator. `read_range` reopens the path, checks size and modification
   time, and reads only the requested range in blocks. Same-size changes with identical timestamps
   can go undetected. No revision is exposed.
-- `write` uses exclusive creation for `Absent` and truncates for `None`. `Matches` returns
-  `UnsupportedPrecondition` before I/O. Writes send at most `Limits::upload_chunk_bytes` per
-  request, and reads and writes at most what the server negotiated (up to 1 MiB). The API
-  accepts a whole input vector. Failed writes can leave partial files.
-- `create_dir` accepts existing directories. `delete` accepts missing paths and removes files or
-  empty directories. `rename` only moves within one share and refuses replacement.
+- `write` is atomic. It uploads to a new hidden file next to the target
+  (`.cloudset-<32 hex digits>.tmp`), flushes it and renames it over the target: replacing it for
+  `None`, refusing to for `Absent` (`PreconditionFailed`). Until the rename the target keeps its
+  previous content, so an interrupted write never truncates or half-writes it, and a failure
+  before the rename is an ordinary error, not `CommitUnconfirmed`. A refused write deletes its
+  temporary file; one cut off by a lost connection leaves it behind, recognizable with
+  `smb::is_temporary` and safe to delete once no write that may own it is running. Replacing
+  makes a new file, so the old file's attributes, security descriptor and alternate data streams
+  are not kept, and a target that another client holds open without delete sharing cannot be
+  replaced (`Forbidden`). `Matches` returns `UnsupportedPrecondition` before I/O. Writes send at
+  most `Limits::upload_chunk_bytes` per request, and reads and writes at most what the server
+  negotiated (up to 1 MiB). The API accepts a whole input vector.
+- `create_dir` accepts existing directories. `delete` accepts missing paths and removes a file, or
+  a directory with everything in it, like the other providers. A directory is emptied depth first,
+  one item at a time, so a failure can leave part of it behind; deleting again finishes. Items are
+  opened as themselves (`FILE_OPEN_REPARSE_POINT`), so symbolic links and junctions are removed,
+  never followed, even where the server lists them as ordinary directories. Samba 4.25 confirms
+  deleting a link without removing it, so a directory holding one fails with
+  `DIRECTORY_NOT_EMPTY`; what the link points to is untouched. Read-only items, more entries than
+  `Limits::max_entries` in one directory, and items added while it is emptied stop the delete.
+  `rename` only moves within one share and refuses replacement; a link is renamed itself.
 - The client keeps one session and the most recently used share connected; addressing another
   share disconnects it and connects the new one. Share enumeration uses IPC$ alongside it.
 - A transport failure, a tampered or malformed response or a cancelled call makes every later
@@ -87,6 +102,10 @@ carry one unframed message each, and `simsmb::framing` adds and strips the TCP h
   A mutation whose request may have reached the server without a verified answer returns
   `CommitUnconfirmed`. Check the remote state before retrying it. `revoke` disconnects and logs
   off. Passwords remain valid.
+- Servers drop idle connections (Windows after 15 minutes without open files), and so do NAT
+  routers, sleep and network changes. Before reusing a session that has been idle, call `check`
+  (an SMB ECHO) under a short deadline and reconnect if it fails, so that a dropped connection
+  does not fail the next real request. `is_usable` tells whether a session can still send.
 
 ## Verification
 

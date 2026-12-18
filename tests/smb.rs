@@ -180,7 +180,6 @@ mod memory {
             assert_eq!(client.write(path(bad), vec![], Precondition::None).await, Err(CloudError::InvalidPath));
         }
 
-        assert_eq!(client.delete(dir.clone()).await, Err(CloudError::Provider { code: 0xc000_0101 }));
         client.delete(name.clone()).await.unwrap();
         client.delete(name.clone()).await.unwrap();
         client.delete(path("dir/empty")).await.unwrap();
@@ -281,16 +280,45 @@ mod memory {
         client.reconnect(MemoryServer::connect(&server)).await.unwrap();
         assert_eq!(client.read(path("docs/readme.txt")).await.unwrap().unwrap().data, b"hello");
 
-        // CREATE reached the server but its response was lost.
+        // CREATE of the temporary file reached the server but its response was lost: the target was not touched.
         server.lock().unwrap().inject(Fault::FailReceive);
-        assert_eq!(client.write(path("new"), vec![1], Precondition::Absent).await, Err(CloudError::CommitUnconfirmed));
-        assert_eq!(file(&server, "public", "new"), Some(vec![]));
+        assert_eq!(client.write(path("new"), vec![1], Precondition::Absent).await, Err(CloudError::InvalidConnection));
+        assert_eq!(file(&server, "public", "new"), None);
+        assert_eq!(temporaries(&server, "").len(), 1);
+        client.reconnect(MemoryServer::connect(&server)).await.unwrap();
+        // CREATE reached the server but its response was lost.
+        client.stat(path("docs")).await.unwrap();
+        server.lock().unwrap().inject(Fault::FailReceive);
+        assert_eq!(client.create_dir(path("made")).await, Err(CloudError::CommitUnconfirmed));
+        assert!(server.lock().unwrap().is_directory("public", "made"));
         client.reconnect(MemoryServer::connect(&server)).await.unwrap();
         // A tampered response to a mutation is just as uncertain.
-        client.stat(path("new")).await.unwrap();
+        client.stat(path("docs")).await.unwrap();
         server.lock().unwrap().inject(Fault::CorruptSignature);
-        assert_eq!(client.delete(path("new")).await, Err(CloudError::CommitUnconfirmed));
+        assert_eq!(client.create_dir(path("made2")).await, Err(CloudError::CommitUnconfirmed));
         client.reconnect(MemoryServer::connect(&server)).await.unwrap();
+        // Opening an item to delete or rename it changes nothing: a lost or tampered answer to that CREATE is an
+        // ordinary failure, and the item is still there.
+        client.write(path("new"), vec![1], Precondition::Absent).await.unwrap();
+        server.lock().unwrap().inject(Fault::CorruptSignature);
+        assert_eq!(client.delete(path("new")).await, Err(CloudError::InvalidResponse("SMB protocol or security negotiation failed")));
+        client.reconnect(MemoryServer::connect(&server)).await.unwrap();
+        client.stat(path("docs")).await.unwrap();
+        server.lock().unwrap().inject(Fault::FailReceive);
+        assert_eq!(client.rename(path("new"), path("newer")).await, Err(CloudError::InvalidConnection));
+        client.reconnect(MemoryServer::connect(&server)).await.unwrap();
+        assert_eq!(file(&server, "public", "new"), Some(vec![1]));
+        // The server refuses the SET_INFO that deletes: a definite failure.
+        client.stat(path("docs")).await.unwrap();
+        server.lock().unwrap().inject(Fault::Status { command: Command::SetInfo, status: NtStatus::INTERNAL_ERROR });
+        assert_eq!(client.delete(path("new")).await, Err(CloudError::Provider { code: 0xc000_00e5 }));
+        assert_eq!(file(&server, "public", "new"), Some(vec![1]));
+        // It reached the server, but its answer was lost: unconfirmed.
+        let mut breaking = SmbClient::connect(config("public"), Breaking::new(&server, Command::SetInfo, 0, true)).await.unwrap();
+        assert_eq!(breaking.delete(path("new")).await, Err(CloudError::CommitUnconfirmed));
+        drop(breaking);
+        assert_eq!(file(&server, "public", "new"), None);
+        client.write(path("new"), vec![1], Precondition::Absent).await.unwrap();
         server.lock().unwrap().inject(Fault::CorruptSignature);
         assert_eq!(client.stat(path("docs")).await, Err(CloudError::InvalidResponse("SMB protocol or security negotiation failed")));
         client.reconnect(MemoryServer::connect(&server)).await.unwrap();
@@ -300,6 +328,7 @@ mod memory {
         assert_eq!(client.delete(path("docs/readme.txt")).await, Err(CloudError::CommitUnconfirmed));
         server.lock().unwrap().inject(Fault::Status { command: Command::Write, status: NtStatus::DISK_FULL });
         assert_eq!(client.write(path("full"), vec![1], Precondition::None).await, Err(CloudError::QuotaExceeded));
+        assert_eq!((file(&server, "public", "full"), temporaries(&server, "").len()), (None, 1));
         server.lock().unwrap().inject(Fault::Status { command: Command::Create, status: NtStatus::ACCESS_DENIED });
         assert_eq!(client.stat(path("docs")).await, Err(CloudError::Forbidden));
         server.lock().unwrap().inject(Fault::Interim(2));
@@ -311,6 +340,309 @@ mod memory {
         assert_eq!(client.stat(path("docs")).await, Err(CloudError::InvalidConnection));
         client.reconnect(MemoryServer::connect(&server)).await.unwrap();
         assert!(client.stat(path("docs")).await.unwrap().is_some());
+    }
+
+    /// Names of the temporary files that interrupted writes left in a directory of `public`.
+    fn temporaries(server: &Server, dir: &str) -> Vec<String> {
+        server.lock().unwrap().list("public", dir).unwrap().into_iter().map(|e| e.name).filter(|n| is_temporary(n)).collect()
+    }
+
+    /// Breaks the connection at the `nth` request (counting from 0) with `command`: before sending it, or after the
+    /// server processed it, losing its response. Everything after that fails.
+    struct Breaking {
+        inner: MemoryTransport,
+        command: Command,
+        nth: usize,
+        deliver: bool,
+        broken: bool,
+    }
+
+    impl Breaking {
+        fn new(server: &Server, command: Command, nth: usize, deliver: bool) -> Self {
+            Self { inner: MemoryServer::connect(server), command, nth, deliver, broken: false }
+        }
+    }
+
+    impl SmbTransport for Breaking {
+        async fn send(&mut self, message: Vec<u8>) -> std::io::Result<()> {
+            if self.broken {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            // Requests to the plain `public` share are signed, not encrypted: the header is readable.
+            if message.starts_with(b"\xfeSMB") && u16::from_le_bytes([message[12], message[13]]) == self.command.code() {
+                if self.nth == 0 {
+                    self.broken = true;
+                    if !self.deliver {
+                        return Err(std::io::ErrorKind::BrokenPipe.into());
+                    }
+                }
+                self.nth = self.nth.wrapping_sub(1);
+            }
+            self.inner.send(message).await
+        }
+
+        async fn receive(&mut self) -> std::io::Result<Vec<u8>> {
+            if self.broken {
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
+            self.inner.receive().await
+        }
+    }
+
+    /// A change to the server's state, made from outside any session.
+    type Meddle = Box<dyn FnOnce(&mut MemoryServer) + Send>;
+
+    /// Runs `meddle` on the server just before the `nth` request (counting from 0) with `command` reaches it.
+    struct Meddling {
+        inner: MemoryTransport,
+        command: Command,
+        nth: usize,
+        meddle: Option<Meddle>,
+    }
+
+    impl SmbTransport for Meddling {
+        async fn send(&mut self, message: Vec<u8>) -> std::io::Result<()> {
+            if message.starts_with(b"\xfeSMB") && u16::from_le_bytes([message[12], message[13]]) == self.command.code() {
+                if self.nth == 0
+                    && let Some(meddle) = self.meddle.take()
+                {
+                    meddle(&mut self.inner.server().lock().unwrap());
+                }
+                self.nth = self.nth.wrapping_sub(1);
+            }
+            self.inner.send(message).await
+        }
+
+        async fn receive(&mut self) -> std::io::Result<Vec<u8>> {
+            self.inner.receive().await
+        }
+    }
+
+    fn names(server: &Server, dir: &str) -> Vec<String> {
+        server.lock().unwrap().list("public", dir).map(|entries| entries.into_iter().map(|e| e.name).collect()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn directories_are_deleted_with_their_contents() {
+        let server = server();
+        {
+            let mut state = server.lock().unwrap();
+            for file in ["tree/1", "tree/a/2", "tree/a/b/3", "tree/a/b/c/4", "tree/z/5", "target/keep.txt"] {
+                state.put_file("public", file, file.as_bytes());
+            }
+            state.make_directory("public", "tree/empty");
+            state.make_directory("public", "tree/a/b/c/empty");
+            // Links are removed themselves; reaching through them would stop with STATUS_STOPPED_ON_SYMLINK.
+            state.put_link("public", "tree/dirlink", true);
+            state.put_link("public", "tree/a/filelink", false);
+        }
+        let mut client = connect(&server, config("public")).await;
+        client.delete(path("tree")).await.unwrap();
+        assert!(!server.lock().unwrap().is_directory("public", "tree"));
+        assert_eq!(names(&server, ""), ["docs", "target"]);
+        assert_eq!(file(&server, "public", "target/keep.txt").as_deref(), Some(&b"target/keep.txt"[..]));
+        assert_eq!(server.lock().unwrap().open_handle_count(), 0);
+        // A link named directly goes alone; an already missing tree is fine.
+        server.lock().unwrap().put_link("public", "target/link", true);
+        client.delete(path("target/link")).await.unwrap();
+        assert_eq!(names(&server, "target"), ["keep.txt"]);
+        client.delete(path("tree")).await.unwrap();
+        // Roots stay protected.
+        assert_eq!(client.delete(RemotePath::root()).await, Err(CloudError::InvalidPath));
+
+        // A read-only file stops the delete; what came before it is gone, and the rest stays.
+        server.lock().unwrap().put_file("public", "ro/a", b"a");
+        server.lock().unwrap().put_file("public", "ro/sub/z", b"z");
+        let mut other = simsmb::Client::connect(
+            simsmb::ClientConfig::new("nas", Credentials::new("alice", "secret")),
+            MemoryServer::connect(&server),
+            simsmb::SystemEnvironment,
+        )
+        .await
+        .unwrap();
+        let tree = other.tree_connect("public").await.unwrap();
+        let readonly =
+            simsmb::CreateOptions::new().write(true).disposition(simsmb::Disposition::Create).attributes(simsmb::FileAttributes::READONLY);
+        let open = other.create(tree, "ro\\m", &readonly).await.unwrap();
+        other.close(tree, open.file_id).await.unwrap();
+        assert_eq!(client.delete(path("ro")).await, Err(CloudError::Provider { code: 0xc000_0121 }));
+        assert_eq!(names(&server, "ro"), ["a", "m"]);
+        assert!(client.is_usable());
+
+        // More entries than the limit allows to list.
+        let mut limited = connect(&server, config("public").with_limits(Limits::default().with_max_entries(1))).await;
+        assert_eq!(limited.delete(path("ro")).await, Err(CloudError::TooLarge));
+        assert_eq!(names(&server, "ro"), ["a", "m"]);
+
+        // Interrupted: the deletes that went through stay done, and deleting again finishes.
+        for file in ["big/x/1", "big/x/2", "big/y/3", "big/4"] {
+            server.lock().unwrap().put_file("public", file, b"1");
+        }
+        let mut broken = SmbClient::connect(config("public"), Breaking::new(&server, Command::SetInfo, 2, true)).await.unwrap();
+        assert_eq!(broken.delete(path("big")).await, Err(CloudError::CommitUnconfirmed));
+        drop(broken);
+        assert!(server.lock().unwrap().is_directory("public", "big"));
+        client.delete(path("big")).await.unwrap();
+        assert!(!server.lock().unwrap().is_directory("public", "big"));
+
+        // An item added while the directory is being emptied is not deleted unseen.
+        for file in ["busy/1", "busy/2"] {
+            server.lock().unwrap().put_file("public", file, b"1");
+        }
+        let meddling = Meddling {
+            inner: MemoryServer::connect(&server),
+            command: Command::SetInfo,
+            nth: 2,
+            meddle: Some(Box::new(|state| assert!(state.put_file("public", "busy/late", b"late")))),
+        };
+        let mut racing = SmbClient::connect(config("public"), meddling).await.unwrap();
+        assert_eq!(racing.delete(path("busy")).await, Err(CloudError::Provider { code: 0xc000_0101 }));
+        assert_eq!(names(&server, "busy"), ["late"]);
+        client.delete(path("busy")).await.unwrap();
+        assert!(!server.lock().unwrap().is_directory("public", "busy"));
+
+        // Encrypted shares take the same path.
+        server.lock().unwrap().put_file("secure", "d/e/f", b"1");
+        let mut secure = connect(&server, config("secure")).await;
+        secure.delete(path("d")).await.unwrap();
+        assert!(server.lock().unwrap().list("secure", "").unwrap().is_empty());
+        assert_eq!(server.lock().unwrap().open_handle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn interrupted_writes_leave_the_target_intact() {
+        let server = server();
+        server.lock().unwrap().put_file("public", "docs/keep", b"original");
+        let config = config("public").with_limits(Limits::default().with_upload_chunk_bytes(1000));
+        let data: Vec<u8> = (0..5000).map(|i| (i % 249) as u8).collect();
+        let keep = || file(&server, "public", "docs/keep");
+        let broken =
+            async |command, nth, deliver| SmbClient::connect(config.clone(), Breaking::new(&server, command, nth, deliver)).await.unwrap();
+
+        // The connection drops after the server stored two of five chunks: an overwrite and a creation both
+        // fail without touching their target, and the partial temporary file stays behind.
+        let mut client = broken(Command::Write, 1, true).await;
+        assert_eq!(client.write(path("docs/keep"), data.clone(), Precondition::None).await, Err(CloudError::InvalidConnection));
+        assert!(!client.is_usable());
+        assert_eq!(keep().as_deref(), Some(&b"original"[..]));
+        let left = temporaries(&server, "docs");
+        assert_eq!(left.len(), 1);
+        assert_eq!(file(&server, "public", &format!("docs/{}", left[0])).map(|d| d.len()), Some(2000));
+        client = broken(Command::Write, 0, false).await;
+        assert_eq!(client.write(path("docs/fresh"), data.clone(), Precondition::Absent).await, Err(CloudError::InvalidConnection));
+        assert_eq!(file(&server, "public", "docs/fresh"), None);
+        client = broken(Command::Flush, 0, true).await;
+        assert_eq!(client.write(path("docs/keep"), data.clone(), Precondition::None).await, Err(CloudError::InvalidConnection));
+        assert_eq!(keep().as_deref(), Some(&b"original"[..]));
+        // Every write picks a fresh name.
+        let left = temporaries(&server, "docs");
+        assert_eq!(left.len(), 3);
+        assert!(left[0] != left[1] && left[1] != left[2] && left[0] != left[2]);
+
+        // The rename may or may not have reached the server: unconfirmed, whichever happened.
+        client = broken(Command::SetInfo, 0, false).await;
+        assert_eq!(client.write(path("docs/keep"), data.clone(), Precondition::None).await, Err(CloudError::CommitUnconfirmed));
+        assert_eq!(keep().as_deref(), Some(&b"original"[..]));
+        assert_eq!(temporaries(&server, "docs").len(), 4);
+        client = broken(Command::SetInfo, 0, true).await;
+        assert_eq!(client.write(path("docs/keep"), data.clone(), Precondition::None).await, Err(CloudError::CommitUnconfirmed));
+        assert_eq!(keep(), Some(data.clone()));
+        assert_eq!(temporaries(&server, "docs").len(), 4);
+        // Renamed, then the connection dropped before the result could be confirmed.
+        client = broken(Command::Close, 0, true).await;
+        assert_eq!(client.write(path("docs/keep"), b"third".to_vec(), Precondition::None).await, Err(CloudError::CommitUnconfirmed));
+        assert_eq!(keep().as_deref(), Some(&b"third"[..]));
+        assert_eq!(temporaries(&server, "docs").len(), 4);
+
+        // Leftovers are ordinary files that a working session can remove.
+        drop(client);
+        let mut client = connect(&server, config).await;
+        for name in temporaries(&server, "docs") {
+            client.delete(path(&format!("docs/{name}"))).await.unwrap();
+        }
+        assert!(temporaries(&server, "docs").is_empty());
+        let written = client.write(path("docs/keep"), data.clone(), Precondition::None).await.unwrap();
+        assert_eq!((written.path, written.size), (path("docs/keep"), Some(5000)));
+        assert_eq!(keep(), Some(data));
+        assert_eq!(server.lock().unwrap().list("public", "docs").unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refused_writes_remove_their_temporary_file() {
+        let server = server();
+        server.lock().unwrap().put_file("public", "docs/keep", b"original");
+        let mut client = connect(&server, config("public")).await;
+        let keep = || file(&server, "public", "docs/keep");
+        let attempt = |status| Fault::Status { command: Command::SetInfo, status };
+
+        for (fault, error) in [
+            (Fault::Status { command: Command::Write, status: NtStatus::DISK_FULL }, CloudError::QuotaExceeded),
+            (Fault::Status { command: Command::Flush, status: NtStatus::INTERNAL_ERROR }, CloudError::Provider { code: 0xc000_00e5 }),
+            (attempt(NtStatus::ACCESS_DENIED), CloudError::Forbidden),
+        ] {
+            server.lock().unwrap().inject(fault);
+            assert_eq!(client.write(path("docs/keep"), b"new".to_vec(), Precondition::None).await, Err(error));
+            assert_eq!(keep().as_deref(), Some(&b"original"[..]));
+            assert!(temporaries(&server, "docs").is_empty());
+            assert!(client.is_usable());
+        }
+        // Absent refuses an existing name at the rename, after the upload.
+        assert_eq!(client.write(path("docs/keep"), b"new".to_vec(), Precondition::Absent).await, Err(CloudError::PreconditionFailed));
+        assert_eq!(client.write(path("docs/KEEP"), b"new".to_vec(), Precondition::Absent).await, Err(CloudError::PreconditionFailed));
+        // A directory is not replaced by a file.
+        assert_eq!(client.write(path("docs"), b"new".to_vec(), Precondition::None).await, Err(CloudError::Forbidden));
+        server.lock().unwrap().inject(attempt(NtStatus::OBJECT_NAME_COLLISION));
+        assert_eq!(client.write(path("docs"), b"new".to_vec(), Precondition::None).await, Err(CloudError::Forbidden));
+        assert!(server.lock().unwrap().is_directory("public", "docs"));
+        assert!(temporaries(&server, "").is_empty());
+        assert_eq!(client.write(path("missing/file"), b"new".to_vec(), Precondition::None).await, Err(CloudError::NotFound));
+        assert!(server.lock().unwrap().list("public", "missing").is_none());
+        // Another session has the target open without allowing deletion, so it cannot be replaced.
+        let mut other = simsmb::Client::connect(
+            simsmb::ClientConfig::new("nas", Credentials::new("alice", "secret")),
+            MemoryServer::connect(&server),
+            simsmb::SystemEnvironment,
+        )
+        .await
+        .unwrap();
+        let tree = other.tree_connect("public").await.unwrap();
+        let held = other.create(tree, "docs\\keep", &simsmb::CreateOptions::new().share(true, true, false)).await.unwrap();
+        assert_eq!(client.write(path("docs/keep"), b"new".to_vec(), Precondition::None).await, Err(CloudError::Forbidden));
+        other.close(tree, held.file_id).await.unwrap();
+        assert_eq!(keep().as_deref(), Some(&b"original"[..]));
+        assert!(temporaries(&server, "docs").is_empty());
+        assert_eq!(server.lock().unwrap().open_handle_count(), 0);
+        client.write(path("docs/keep"), b"new".to_vec(), Precondition::None).await.unwrap();
+        assert_eq!(keep().as_deref(), Some(&b"new"[..]));
+
+        // Encrypted shares take the same path.
+        let mut secure = connect(&server, config("secure")).await;
+        secure.write(path("f"), b"1".to_vec(), Precondition::Absent).await.unwrap();
+        secure.write(path("f"), b"22".to_vec(), Precondition::None).await.unwrap();
+        assert_eq!(file(&server, "secure", "f").as_deref(), Some(&b"22"[..]));
+        assert_eq!(server.lock().unwrap().list("secure", "").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_sessions_can_be_checked() {
+        let server = server();
+        let mut client = connect(&server, config("public")).await;
+        assert!(client.is_usable());
+        client.check().await.unwrap();
+        server.lock().unwrap().inject(Fault::FailReceive);
+        assert_eq!(client.check().await, Err(CloudError::InvalidConnection));
+        assert!(!client.is_usable());
+        assert_eq!(client.check().await, Err(CloudError::InvalidConnection));
+        client.reconnect(MemoryServer::connect(&server)).await.unwrap();
+        assert!(client.is_usable());
+        client.check().await.unwrap();
+        server.lock().unwrap().inject(Fault::CorruptSignature);
+        assert_eq!(client.check().await, Err(CloudError::InvalidResponse("SMB protocol or security negotiation failed")));
+        assert!(!client.is_usable());
+        server.lock().unwrap().inject(Fault::FailSend);
+        assert_eq!(client.reconnect(MemoryServer::connect(&server)).await, Err(CloudError::InvalidConnection));
+        assert!(!client.is_usable());
+        assert_eq!(client.check().await, Err(CloudError::InvalidConnection));
     }
 
     #[tokio::test]
@@ -397,6 +729,7 @@ mod memory {
         send(client.delete(path("a")));
         send(client.rename(path("a"), path("b")));
         send(client.reconnect(MemoryServer::connect(&server)));
+        send(client.check());
         send(client.revoke());
     }
 }
@@ -404,6 +737,39 @@ mod memory {
 #[cfg(feature = "smb-tokio")]
 mod live {
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    /// Sends `countdown` more messages normally, then one whose response is lost; after it the connection is dead.
+    /// `usize::MAX` never breaks.
+    struct Severed {
+        inner: TokioTcpTransport,
+        countdown: Arc<AtomicUsize>,
+        broken: bool,
+    }
+
+    impl SmbTransport for Severed {
+        async fn send(&mut self, message: Vec<u8>) -> std::io::Result<()> {
+            if self.broken {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            match self.countdown.load(Ordering::SeqCst) {
+                0 => self.broken = true,
+                usize::MAX => {}
+                n => self.countdown.store(n - 1, Ordering::SeqCst),
+            }
+            self.inner.send(message).await
+        }
+
+        async fn receive(&mut self) -> std::io::Result<Vec<u8>> {
+            if self.broken {
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
+            self.inner.receive().await
+        }
+    }
 
     fn server_config() -> Result<SmbConnection, Box<dyn std::error::Error>> {
         use std::env::var;
@@ -438,7 +804,34 @@ mod live {
         );
         client.write(path.clone(), data.clone(), Precondition::Absent).await?;
         assert_eq!(client.write(path.clone(), vec![], Precondition::Absent).await, Err(CloudError::PreconditionFailed));
-        assert_eq!(client.list(dir.clone()).await?[0].path, path);
+        assert_eq!(client.list(dir.clone()).await?.into_iter().map(|e| e.path).collect::<Vec<_>>(), std::slice::from_ref(&path));
+        // Overwrites go through a temporary file and a replacing rename; refused ones remove it again.
+        let other: Vec<_> = data.iter().rev().copied().collect();
+        assert_eq!(client.write(path.clone(), other.clone(), Precondition::None).await?.size, Some(other.len() as u64));
+        assert_eq!(client.read(path.clone()).await?.unwrap().data, other);
+        client.write(path.clone(), data.clone(), Precondition::None).await?;
+        assert_eq!(client.write(dir.clone(), vec![1], Precondition::None).await, Err(CloudError::Forbidden));
+        assert!(client.stat(dir.clone()).await?.unwrap().is_dir);
+        let names: Vec<_> = client.list(dir.clone()).await?.into_iter().map(|e| e.path).collect();
+        assert_eq!(names, std::slice::from_ref(&path));
+        assert!(client.is_usable());
+        client.check().await?;
+        // The connection drops in the middle of an overwrite, after the server stored part of it.
+        let countdown = Arc::new(AtomicUsize::new(usize::MAX));
+        let small_chunks = config.clone().with_limits(cloudset::Limits::default().with_upload_chunk_bytes(65536));
+        let severed = Severed { inner: TokioTcpTransport::connect(config.endpoint()).await?, countdown: countdown.clone(), broken: false };
+        let mut fragile = SmbClient::connect(small_chunks, severed).await?;
+        fragile.stat(path.clone()).await?;
+        // CREATE, then four of the 23 WRITEs; the fifth is sent and its response lost.
+        countdown.store(5, Ordering::SeqCst);
+        assert_eq!(fragile.write(path.clone(), other.clone(), Precondition::None).await, Err(CloudError::InvalidConnection));
+        assert!(!fragile.is_usable());
+        drop(fragile);
+        assert_eq!(client.read(path.clone()).await?.unwrap().data, data);
+        let left: Vec<_> = client.list(dir.clone()).await?.into_iter().filter(|e| is_temporary(e.path.name().unwrap())).collect();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].size.is_some_and(|size| size > 0 && size < other.len() as u64));
+        client.delete(left[0].path.clone()).await?;
         assert_eq!(client.read(path.clone()).await?.unwrap().data, data);
         let handle = client.open(path.clone()).await?.unwrap();
         assert_eq!(client.read_range(&handle, 1_499_990, 40).await?.data, &data[1_499_990..]);
@@ -459,13 +852,37 @@ mod live {
         assert_eq!(client.read_range(&handle, 0, 1).await, Err(CloudError::StaleHandle));
         let sub = dir.join("sub")?;
         client.create_dir(sub.clone()).await?;
-        assert!(matches!(client.delete(dir.clone()).await, Err(CloudError::Provider { .. })));
+        // A directory goes with everything in it.
+        let tree = dir.join("tree")?;
+        client.create_dir(tree.clone()).await?;
+        client.create_dir(tree.join("a")?).await?;
+        client.create_dir(tree.join("a")?.join("b")?).await?;
+        client.create_dir(tree.join("empty")?).await?;
+        for file in [tree.join("1")?, tree.join("a")?.join("2")?, tree.join("a")?.join("b")?.join("3")?] {
+            client.write(file, vec![7; 10], Precondition::Absent).await?;
+        }
+        client.delete(tree.clone()).await?;
+        assert_eq!(client.stat(tree.clone()).await?, None);
+        client.delete(tree).await?;
         client.rename(path, sub.join("moved")?).await?;
         client.rename(sub.join("moved")?, dest.clone()).await?;
         client.delete(sub).await?;
         client.delete(dest.clone()).await?;
         client.delete(dest).await?;
         client.delete(dir).await?;
+        if var("SMB_LINKS").is_ok() {
+            // `links` holds `sub/f.txt` and symbolic links to `outside` and to `outside/keep.txt`. Deleting it removes
+            // `sub` and never follows a link; a server may decline to remove the links themselves.
+            let links = root.join("links")?;
+            match client.delete(links.clone()).await {
+                Ok(()) => assert_eq!(client.stat(links.clone()).await?, None),
+                Err(CloudError::Provider { code: 0xc000_0101 }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            assert_eq!(client.stat(links.join("sub")?).await?, None);
+            let keep = root.join("outside")?.join("keep.txt")?;
+            assert_eq!(client.read(keep).await?.unwrap().data, b"keep\n");
+        }
         client.revoke().await?;
         Ok(())
     }

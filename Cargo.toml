@@ -26,7 +26,7 @@ smb = ["dep:simsmb"]
 smb-tokio = ["smb", "dep:tokio"]
 
 [dependencies]
-simsmb = { path = "../Simsmb", version = "0.1.0", optional = true }
+simsmb = { version = "0.1.0", optional = true }
 tokio = { version = "1.54.1", optional = true, features = ["io-util", "net", "time"] }
 base64 = "0.23.1"
 httpdate = "1.0.3"
@@ -42,6 +42,8 @@ zeroize = "1.9.0"
 
 [dev-dependencies]
 cloudset = { path = ".", features = ["testing"] }
+# A second SMB session in the tests, holding files open.
+simsmb = { version = "0.1.0", features = ["testing"] }
 # Only for the executor examples, which talk to a real server: `ureq_executor` (blocking) and `reqwest_executor` (async).
 ureq = { version = "3.5.1", default-features = false, features = ["rustls", "platform-verifier"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
