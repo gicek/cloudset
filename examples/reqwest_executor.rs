@@ -71,9 +71,6 @@ fn env(name: &str) -> Result<String, String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // reqwest is built without a bundled crypto provider here; use ring, as the rest of the examples do.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let endpoint = Endpoint::parse(&env("CLOUDSET_URL")?, Transport::RequireHttps)?;
     let config = ClientConfig::new("cloudset-example/0.4");
     let executor = Executor::new(config.limits.max_body_bytes)?;
