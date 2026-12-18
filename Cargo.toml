@@ -1,6 +1,6 @@
 [package]
 name = "cloudset"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Storage client for SMB, WebDAV, Nextcloud, Synology, Dropbox, OneDrive and Google Drive with caller-provided transport"

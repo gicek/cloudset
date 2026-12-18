@@ -31,10 +31,10 @@ It has its own session and transport API. The following overview describes the d
 
 ```toml
 [dependencies]
-cloudset = "0.6"
+cloudset = "0.7"
 
 [dev-dependencies]
-cloudset = { version = "0.6", features = ["testing"] }
+cloudset = { version = "0.7", features = ["testing"] }
 ```
 
 | Feature | Default | What it adds |
@@ -43,7 +43,7 @@ cloudset = { version = "0.6", features = ["testing"] }
 | `smb-tokio` | off | `smb` plus `smb::TokioTcpTransport`, a Direct TCP transport on Tokio. |
 | `testing` | off | `cloudset::testing`: in-memory WebDAV (`MemoryDav`), Synology with QuickConnect (`testing::synology::MemorySynology`), and Dropbox, OneDrive and Google Drive (`testing::oauth::MemoryCloud`) servers. With `smb`, also an in-memory SMB server (`testing::smb::MemoryServer`). For tests only. |
 
-For SMB, use `cloudset = { version = "0.6", features = ["smb-tokio"] }` (or `smb` with your own transport) and
+For SMB, use `cloudset = { version = "0.7", features = ["smb-tokio"] }` (or `smb` with your own transport) and
 follow the [SMB guide](docs/SMB.md) or [blocking executor](examples/smb_executor.rs).
 
 ## HTTP quick start

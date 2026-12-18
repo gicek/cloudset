@@ -4,6 +4,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
 The SMB client now runs on [simsmb](https://github.com/gicek/simsmb), a sans-IO SMB 2/3 client, instead of
 Smolder. Builds with `smb` get a single RustCrypto generation (digest 0.11) and no Tokio.
 
@@ -329,7 +331,8 @@ This release changes the public API; see "Changed" for the migration.
 - Nextcloud: Login Flow v2 (`begin_login` / `poll_login`, looking up the user ID for the WebDAV address) and revocation of
   the app password.
 
-[Unreleased]: https://github.com/gicek/cloudset/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/gicek/cloudset/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/gicek/cloudset/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/gicek/cloudset/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/gicek/cloudset/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/gicek/cloudset/compare/v0.4.0...v0.4.1
